@@ -5,6 +5,8 @@
 #include <iomanip>
 #include <random>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #include <malloc.h>
@@ -31,7 +33,12 @@ Matrix::Matrix(int n, bool zero_init) : n_(n), data_(nullptr)
     {
         size_t bytes = static_cast<size_t>(n) * n * sizeof(double);
         data_ = static_cast<double *>(ALIGNED_ALLOC(bytes, 64));
-        if (zero_init && data_)
+        if (!data_)
+        {
+            throw std::runtime_error("OOM_RAM: Khong du RAM cap phat ma tran N=" + std::to_string(n) +
+                                     " (" + std::to_string(bytes / (1024 * 1024)) + " MB)");
+        }
+        if (zero_init)
         {
             std::memset(data_, 0, bytes);
         }
@@ -125,7 +132,12 @@ void Matrix::resize(int n, bool zero_init)
     {
         size_t bytes = static_cast<size_t>(n_) * n_ * sizeof(double);
         data_ = static_cast<double *>(ALIGNED_ALLOC(bytes, 64));
-        if (zero_init && data_)
+        if (!data_)
+        {
+            n_ = 0;
+            throw std::runtime_error("OOM_RAM: Khong du RAM resize ma tran N=" + std::to_string(n));
+        }
+        if (zero_init)
         {
             std::memset(data_, 0, bytes);
         }

@@ -33,6 +33,7 @@ import type {
   PresetId,
 } from './types';
 import { AnimatedNumber } from './components/AnimatedNumber';
+import { AnalysisPanel } from './components/AnalysisPanel';
 import { EChartPanel, type ChartKind, type ChartScope, type EChartPanelHandle } from './components/EChartPanel';
 import { HybridPanel } from './components/HybridPanel';
 import { TablesPanel } from './components/TablesPanel';
@@ -69,19 +70,48 @@ function parseCsv(text: string): BenchmarkRecord[] {
   const iA = h.findIndex((x) => x.includes('thuattoan') || x.includes('algo'));
   const iS = h.findIndex((x) => x === 'thoigian_s' || x.includes('time'));
   const iP = h.findIndex((x) => x.includes('kiemdinh') || x.includes('verified'));
+  const iR = h.findIndex((x) => x.includes('solanchay') || x === 'runs');
+  const iMin = h.findIndex((x) => x.includes('thoigian_min'));
+  const iMax = h.findIndex((x) => x.includes('thoigian_max'));
+  const iVar = h.findIndex((x) => x.includes('phuongsai') || x.includes('variance'));
+  const iSd = h.findIndex((x) => x.includes('dolechchuan') || x.includes('stddev'));
+  const iCv = h.findIndex((x) => x.includes('bienthien_cv') || x.includes('cv'));
+  const iGSd = h.findIndex((x) => x.includes('gflops_dolech'));
+  const iMem = h.findIndex((x) => x.includes('bonho_mb'));
+  const iSt = h.findIndex((x) => x.includes('trangthai_loi'));
+  const iSamples = h.findIndex((x) => x.includes('chitiet_lanchay'));
+
   const raw: Omit<BenchmarkRecord, 'gflops' | 'speedup'>[] = [];
   for (let i = 1; i < lines.length; i++) {
     const c = splitCsvLine(lines[i]);
     const n = Number(c[iN]);
     const time = Number(c[iS]);
-    if (n > 0 && time > 0) {
+    const statusNote = iSt >= 0 ? String(c[iSt] || '').trim() : '';
+    const isError = /oom|err|qua tai|loi/i.test(statusNote);
+    const rawSamples = iSamples >= 0 ? String(c[iSamples] || '').trim() : '';
+    const runTimes = rawSamples
+      ? rawSamples.split(';').map((x) => Number(x.trim())).filter((v) => v > 0)
+      : undefined;
+
+    if (n > 0 && (time > 0 || isError)) {
       raw.push({
         id: i,
         n,
         threads: Number(c[iT]) || 1,
         key: detectAlgoKey(c[iA] || ''),
-        time,
-        verified: iP >= 0 ? !String(c[iP]).toLowerCase().includes('fail') : true,
+        time: isError ? 0 : time,
+        verified: !isError && (iP >= 0 ? !String(c[iP]).toLowerCase().includes('fail') : true),
+        runs: iR >= 0 ? Number(c[iR]) || 1 : runTimes?.length || 1,
+        minTime: iMin >= 0 ? Number(c[iMin]) || time : undefined,
+        maxTime: iMax >= 0 ? Number(c[iMax]) || time : undefined,
+        variance: iVar >= 0 ? Number(c[iVar]) || 0 : undefined,
+        stddev: iSd >= 0 ? Number(c[iSd]) || 0 : undefined,
+        cvPct: iCv >= 0 ? Number(c[iCv]) || 0 : undefined,
+        gflopsStd: iGSd >= 0 ? Number(c[iGSd]) || 0 : undefined,
+        memMb: iMem >= 0 ? Number(c[iMem]) || undefined : undefined,
+        runTimes,
+        isError,
+        statusNote: statusNote || undefined,
       });
     }
   }
@@ -133,6 +163,8 @@ export function App() {
   });
   const [chartScope, setChartScope] = useState<ChartScope>('auto');
   const [hiddenAlgos, setHiddenAlgos] = useState<Set<AlgoKey>>(new Set());
+  const [showErrorBars, setShowErrorBars] = useState<boolean>(true);
+  const [showFitCurve, setShowFitCurve] = useState<boolean>(true);
   const [threadN, setThreadN] = useState<number | null>(null);
 
   // Live Execution State
@@ -240,7 +272,7 @@ export function App() {
     if (customNText.trim()) {
       customNText.split(',').forEach((tok) => {
         const v = parseInt(tok.trim(), 10);
-        if (v >= 64 && v <= 16384) out.add(v);
+        if (v >= 64 && v <= 32768) out.add(v);
       });
     }
     return [...out].sort((a, b) => a - b);
@@ -300,24 +332,26 @@ export function App() {
 
   // KPI Metrics
   const kpi = useMemo(() => {
-    if (!records.length) {
+    const valid = records.filter((r) => !r.isError && r.time > 0);
+    if (!valid.length) {
       return {
         peakGflops: 0,
         peakLabel: 'Chưa có dữ liệu',
         maxSpeedup: 0,
         speedupLabel: '—',
         passCount: 0,
-        totalCount: 0,
+        totalCount: records.length,
         ratio: 0,
         maxN: 0,
         bestAtMax: '—',
       };
     }
-    const bG = records.reduce((a, b) => (b.gflops > a.gflops ? b : a));
-    const bS = records.reduce((a, b) => (b.speedup > a.speedup ? b : a));
-    const passCount = records.filter((r) => r.verified).length;
-    const maxN = uniqueMeasuredN[uniqueMeasuredN.length - 1];
-    const atMax = records.filter((r) => r.n === maxN);
+    const bG = valid.reduce((a, b) => (b.gflops > a.gflops ? b : a));
+    const bS = valid.reduce((a, b) => (b.speedup > a.speedup ? b : a));
+    const passCount = records.filter((r) => r.verified && !r.isError).length;
+    const validNs = [...new Set(valid.map((r) => r.n))].sort((a, b) => a - b);
+    const maxN = validNs[validNs.length - 1];
+    const atMax = valid.filter((r) => r.n === maxN);
     const cpus = atMax.filter((r) => ALGO_META[r.key].group === 'cpu');
     const gpus = atMax.filter((r) => ALGO_META[r.key].group !== 'cpu');
     const bCpu = cpus.length ? cpus.reduce((a, b) => (b.gflops > a.gflops ? b : a)) : null;
@@ -334,7 +368,7 @@ export function App() {
       maxN,
       bestAtMax: ALGO_META[(bGpu || bCpu || bG).key].shortName,
     };
-  }, [records, uniqueMeasuredN]);
+  }, [records]);
 
   // Preset Selection
   const applyPreset = (id: 'quick' | 'gpu' | 'full') => {
@@ -647,15 +681,36 @@ export function App() {
       // Give enough visual time (~220ms) so live-growing time bar is clearly visible in demo
       await new Promise((r) => setTimeout(r, Math.max(120, Math.min(280, 2600 / tasks.length))));
 
-      const g = simG(tk.n, tk.threads, tk.key);
-      const time = (2.0 * tk.n ** 3) / (g * 1e9);
-      const rec = { id: seqId++, n: tk.n, threads: tk.threads, key: tk.key, time, verified: true };
+      const runSamples: number[] = [];
+      for (let rIdx = 0; rIdx < runs; rIdx++) {
+        const gRun = simG(tk.n, tk.threads, tk.key);
+        runSamples.push((2.0 * tk.n ** 3) / (gRun * 1e9));
+      }
+      const meanTime = runSamples.reduce((a, b) => a + b, 0) / runSamples.length;
+      const g = (2.0 * tk.n ** 3) / (meanTime * 1e9);
+      const rec = {
+        id: seqId++,
+        n: tk.n,
+        threads: tk.threads,
+        key: tk.key,
+        time: meanTime,
+        runTimes: runSamples,
+        verified: true,
+      };
       setRecords((prev) => computeMetrics([...prev, rec]));
       setCompletedSteps(i + 1);
       setDoneBySize((prev) => ({ ...prev, [tk.n]: (prev[tk.n] || 0) + 1 }));
+      const sd =
+        runSamples.length > 1
+          ? Math.sqrt(
+              runSamples.reduce((acc, t) => acc + (t - meanTime) ** 2, 0) / (runSamples.length - 1)
+            )
+          : 0;
+      const cv = meanTime > 0 ? (sd / meanTime) * 100 : 0;
       setConsoleLog(
         (prev) =>
-          prev + `[${i + 1}/${tasks.length}] N=${tk.n} ${ALGO_META[tk.key].name} (${tk.threads}T): ${time.toFixed(4)}s · ${g.toFixed(1)} GFLOPS\n`
+          prev +
+          `[${i + 1}/${tasks.length}] N=${tk.n} ${ALGO_META[tk.key].name} (${tk.threads}T): ${meanTime.toFixed(4)}s (r=${runs} | SD=${sd.toFixed(4)}s | CV=${cv.toFixed(1)}%) · ${g.toFixed(1)} GFLOPS\n`
       );
     }
 
@@ -671,10 +726,11 @@ export function App() {
       window.location.href = '/api/download/csv';
       return;
     }
-    const header = 'STT,KichThuoc_N,SoLuong_Luong_q,ThuatToan,ThoiGian_s,HieuNang_GFLOPS,TangToc_Speedup,KiemDinh';
+    const header =
+      'STT,KichThuoc_N,SoLuong_Luong_q,ThuatToan,ThoiGian_s,HieuNang_GFLOPS,TangToc_Speedup,KiemDinh,SoLanChay_Runs,ThoiGian_Min_s,ThoiGian_Max_s,PhuongSai_s2,DoLechChuan_s,BienThien_CV_Pct,GFLOPS_DoLech,BoNho_MB,TrangThai_Loi,ChiTiet_LanChay_s';
     const rows = records.map(
       (r, i) =>
-        `${i + 1},${r.n},${r.threads},"${ALGO_META[r.key].csvName}",${r.time.toFixed(6)},${r.gflops.toFixed(2)},${r.speedup.toFixed(2)},${r.verified ? 'PASSED' : 'FAILED'}`
+        `${i + 1},${r.n},${r.threads},"${ALGO_META[r.key].csvName}",${r.time.toFixed(6)},${r.gflops.toFixed(2)},${r.speedup.toFixed(2)},${r.verified ? 'PASSED' : 'FAILED'},${r.runs ?? 1},${(r.minTime ?? r.time).toFixed(6)},${(r.maxTime ?? r.time).toFixed(6)},${(r.variance ?? 0).toExponential(4)},${(r.stddev ?? 0).toFixed(6)},${(r.cvPct ?? 0).toFixed(2)},${(r.gflopsStd ?? 0).toFixed(2)},${(r.memMb ?? 0).toFixed(2)},"${r.statusNote ?? (r.verified ? 'PASSED' : 'FAILED')}","${(r.runTimes ?? []).map((t) => t.toFixed(6)).join(';')}"`
     );
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' }));
@@ -692,23 +748,30 @@ export function App() {
   return (
     <div className="min-h-screen flex flex-col">
       {/* 1. TOPBAR (52px, full-width responsive, bold LIVE hardware status for projector) */}
-      <header className="sticky top-0 z-30 h-[52px] bg-[var(--surface)] border-b border-[var(--border)] flex items-center">
+      <header className="app-topbar sticky top-0 z-30 h-[52px] bg-[var(--surface)] border-b border-[var(--border)] flex items-center">
         <div className="w-full max-w-[1920px] mx-auto px-4 sm:px-6 xl:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true" className="shrink-0">
-              <rect x="2" y="2" width="6.5" height="6.5" rx="1" fill="currentColor" />
-              <rect x="11.5" y="2" width="6.5" height="6.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
-              <rect x="2" y="11.5" width="6.5" height="6.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
-              <rect x="11.5" y="11.5" width="6.5" height="6.5" rx="1" fill="var(--accent)" />
-            </svg>
+            <span className="brand-mark">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true" className="shrink-0">
+                <rect x="2" y="2" width="6.5" height="6.5" rx="1" fill="currentColor" />
+                <rect x="11.5" y="2" width="6.5" height="6.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
+                <rect x="2" y="11.5" width="6.5" height="6.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
+                <rect x="11.5" y="11.5" width="6.5" height="6.5" rx="1" fill="var(--accent)" />
+              </svg>
+            </span>
             <span className="text-[15px] font-bold tracking-tight whitespace-nowrap">MatMul Bench</span>
 
             {liveBackend && hardware ? (
               <div className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1 rounded border border-[var(--ok)]/40 bg-[var(--ok)]/10 text-xs font-semibold truncate">
                 <span className="w-2 h-2 rounded-full bg-[var(--ok)] shrink-0" />
                 <span className="text-[var(--ok)]">LIVE</span>
-                <span className="text-[var(--ink)] truncate">
-                  {hardware.gpu} ({Math.round(hardware.vram_mb / 1024)}GB) · {hardware.logical_cores} vCPU · {hardware.ram_gb.toFixed(0)}GB RAM
+                <span
+                  className="text-[var(--ink)] truncate"
+                  title={hardware.cuda_status || undefined}
+                >
+                  {hardware.gpu} ({Math.round(hardware.vram_mb / 1024)}GB) ·{' '}
+                  {hardware.cuda_ready ? 'CUDA sẵn sàng' : hardware.has_gpu ? 'CUDA chưa sẵn sàng' : 'Không có GPU CUDA'} ·{' '}
+                  {hardware.logical_cores} vCPU · {hardware.ram_gb.toFixed(0)}GB RAM
                 </span>
               </div>
             ) : (
@@ -816,7 +879,7 @@ export function App() {
       </header>
 
       {/* 2. SINGLE COMMAND BAR (3 1-Click Presets + Honest Scope Toggle + Config Popover + Primary Run CTA) */}
-      <div className="bg-[var(--surface)] border-b border-[var(--border)] relative z-20">
+      <div className="command-bar bg-[var(--surface)] border-b border-[var(--border)] relative z-20">
         <div className="w-full max-w-[1920px] mx-auto px-4 sm:px-6 xl:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             {/* 3 One-Click Demo Presets */}
@@ -1053,12 +1116,12 @@ export function App() {
                     setPreset('custom');
                     setCustomNText(e.target.value);
                   }}
-                  placeholder="Nhập N tùy chọn (VD: 6000, 7000, 8000)"
+                  placeholder="Nhập N tùy chọn (VD: 6000, 12000, 16384)"
                   className="w-full h-9 px-2.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-xs tabular"
                 />
                 {!effectiveSizes.length && (
                   <p className="text-[11px] text-[var(--danger)]">
-                    Hãy chọn ít nhất 1 ô N hoặc nhập giá trị hợp lệ (64–16384).
+                    Hãy chọn ít nhất 1 ô N hoặc nhập giá trị hợp lệ (64–32768).
                   </p>
                 )}
               </div>
@@ -1169,9 +1232,37 @@ export function App() {
 
       {/* MAIN CONTENT (Fluid Full Width, generous breathing space, ~80% for charts) */}
       <main className="flex-1 w-full max-w-[1920px] mx-auto px-4 sm:px-6 xl:px-8 py-5 space-y-5">
+        <section className="app-hero" aria-labelledby="page-title">
+          <div className="app-hero-copy">
+            <span className="app-eyebrow">
+              <span className={`status-dot ${liveBackend ? 'is-live' : ''}`} />
+              {liveBackend ? 'BENCHMARK ĐANG KẾT NỐI' : 'KHÔNG GIAN PHÂN TÍCH HIỆU NĂNG'}
+            </span>
+            <h1 id="page-title">Đo hiệu năng. Tìm ra khác biệt.</h1>
+            <p>
+              So sánh thuật toán nhân ma trận trên CPU, GPU và Hybrid — từ kết quả thực nghiệm đến
+              phân tích chuyên sâu, trong cùng một nơi.
+            </p>
+            <div className="app-hero-tags" aria-label="Các công nghệ được hỗ trợ">
+              <span>CPU · OpenMP</span>
+              <span>GPU · CUDA</span>
+              <span>Hybrid · α*</span>
+            </div>
+          </div>
+          <div className="app-hero-aside" aria-label="Trạng thái dữ liệu">
+            <span className="app-hero-aside-label">TRẠNG THÁI DỮ LIỆU</span>
+            <strong>{liveBackend ? 'Đang đồng bộ' : 'Chế độ xem trước'}</strong>
+            <span>
+              {liveBackend
+                ? `${records.length.toLocaleString('vi-VN')} bản ghi benchmark`
+                : 'Khám phá dashboard với dữ liệu mẫu hoặc nhập CSV của bạn'}
+            </span>
+          </div>
+        </section>
+
         {/* 3. PROJECTOR-GRADE WHITESPACE KPI STRIP (No heavy card borders, smooth AnimatedNumber) */}
-        <section aria-label="Chỉ số hiệu năng nổi bật" className="grid grid-cols-2 lg:grid-cols-4 gap-4 pb-4 border-b border-[var(--border-soft)]">
-          <div>
+        <section aria-label="Chỉ số hiệu năng nổi bật" className="kpi-grid grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="kpi-card">
             <div className="text-xs font-semibold text-[var(--muted)]">Hiệu năng đỉnh</div>
             <div className="text-2xl sm:text-3xl font-bold tracking-tight mt-0.5 text-[var(--ink)]">
               <AnimatedNumber value={kpi.peakGflops} decimals={2} />
@@ -1180,7 +1271,7 @@ export function App() {
             <div className="text-xs text-[var(--muted)] mt-0.5">{kpi.peakLabel}</div>
           </div>
 
-          <div>
+          <div className="kpi-card">
             <div className="text-xs font-semibold text-[var(--muted)]">Tăng tốc tối đa</div>
             <div className="text-2xl sm:text-3xl font-bold tracking-tight mt-0.5 text-[var(--ink)]">
               <AnimatedNumber value={kpi.maxSpeedup} decimals={2} suffix="×" />
@@ -1188,7 +1279,7 @@ export function App() {
             <div className="text-xs text-[var(--muted)] mt-0.5">{kpi.speedupLabel}</div>
           </div>
 
-          <div>
+          <div className="kpi-card">
             <div className="text-xs font-semibold text-[var(--muted)]">Kiểm định Frobenius</div>
             <div className="text-2xl sm:text-3xl font-bold tracking-tight mt-0.5 text-[var(--ok)] tabular">
               {kpi.passCount} / {kpi.totalCount}
@@ -1198,7 +1289,7 @@ export function App() {
             </div>
           </div>
 
-          <div>
+          <div className="kpi-card">
             <div className="text-xs font-semibold text-[var(--muted)]">
               GPU / CPU tại N={kpi.maxN || '—'}
             </div>
@@ -1314,6 +1405,16 @@ export function App() {
               />
             </div>
 
+            {plan?.skipped_algos?.length ? (
+              <div
+                role="alert"
+                className="px-4 py-2 border-t border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200"
+              >
+                Bỏ qua {plan.skipped_algos.map((key) => ALGO_META[key].name).join(', ')} vì GPU CUDA/binary CUDA chưa sẵn sàng.
+                Hãy build lại binary có CUDA phù hợp (Windows: run.bat; Linux: make CUDA_ENABLED=1 CUDA_ARCH=sm_XX), rồi khởi động lại backend.
+              </div>
+            ) : null}
+
             {/* Collapsible Live Console Log Drawer */}
             {logOpen && (
               <pre className="anim-drawer m-0 p-3 border-t border-[var(--border-soft)] bg-[var(--bg)] font-mono text-xs text-[var(--muted)] max-h-44 overflow-auto whitespace-pre-wrap leading-relaxed">
@@ -1324,13 +1425,14 @@ export function App() {
         )}
 
         {/* 5. SINGLE 3-TAB AXIS + WORKSPACE STAGE */}
-        <section className="rounded-md border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+        <section id="workspace" className="workspace-stage rounded-md border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
           {/* Primary 3-Tab Header + Contextual Chart Toolbar */}
           <div className="px-4 sm:px-5 pt-2 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1" role="tablist" aria-label="Khu vực phân tích">
+            <div className="workspace-tabs flex items-center gap-1" role="tablist" aria-label="Khu vực phân tích">
               {(
                 [
                   ['charts', 'Biểu đồ'],
+                  ['analysis', 'Phân tích & Ngưỡng'],
                   ['hybrid', 'Cân bằng Hybrid (α*)'],
                   ['table', 'Bảng dữ liệu'],
                 ] as const
@@ -1399,6 +1501,36 @@ export function App() {
                   >
                     {logScaleByKind[activeScaleKind ?? 'time'] ? 'Thang Log10' : 'Thang Linear'}
                   </button>
+                )}
+
+                {/* Error bars & Curve Fit Toggles */}
+                {metric !== 'threads' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowErrorBars((v) => !v)}
+                      title="Hiển thị thanh sai số Độ lệch chuẩn (±SD)"
+                      className={`h-8 px-2.5 rounded-md border text-xs font-semibold cursor-pointer ${
+                        showErrorBars
+                          ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--subtle)]'
+                          : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--ink)] bg-transparent'
+                      }`}
+                    >
+                      ± SD
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowFitCurve((v) => !v)}
+                      title="Vẽ đường xấp xỉ hàm T(N) = a·N^b trên biểu đồ nhiều N"
+                      className={`h-8 px-2.5 rounded-md border text-xs font-semibold cursor-pointer ${
+                        showFitCurve
+                          ? 'border-[var(--accent)] text-[var(--accent)] bg-[var(--subtle)]'
+                          : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--ink)] bg-transparent'
+                      }`}
+                    >
+                      Xấp xỉ f(N)
+                    </button>
+                  </>
                 )}
 
                 {/* Thread N selector */}
@@ -1656,6 +1788,8 @@ export function App() {
                         activeStep={activeStep}
                         isRunning={isRunning}
                         chartScope={chartScope}
+                        showErrorBars={showErrorBars}
+                        showFitCurve={showFitCurve}
                         height="clamp(420px, 56vh, 620px)"
                       />
                     </div>
@@ -1705,6 +1839,8 @@ export function App() {
                         activeStep={activeStep}
                         isRunning={isRunning}
                         chartScope={chartScope}
+                        showErrorBars={showErrorBars}
+                        showFitCurve={showFitCurve}
                         height="clamp(420px, 56vh, 620px)"
                       />
                     </div>
@@ -1725,6 +1861,8 @@ export function App() {
                     activeStep={activeStep}
                     isRunning={isRunning}
                     chartScope={chartScope}
+                    showErrorBars={showErrorBars}
+                    showFitCurve={showFitCurve}
                     height="clamp(460px, 60vh, 680px)"
                   />
                 )}
@@ -1763,6 +1901,8 @@ export function App() {
                           activeStep={activeStep}
                           isRunning={isRunning}
                           chartScope={chartScope}
+                          showErrorBars={showErrorBars}
+                          showFitCurve={showFitCurve}
                           height="310px"
                           compact
                         />
@@ -1773,6 +1913,9 @@ export function App() {
               </div>
             )}
 
+            {mainTab === 'analysis' && (
+              <AnalysisPanel records={records} hardware={hardware} theme={theme} />
+            )}
             {mainTab === 'hybrid' && <HybridPanel hybrid={hybrid} />}
             {mainTab === 'table' && <TablesPanel records={records} />}
           </div>
@@ -1920,6 +2063,8 @@ export function App() {
                 activeStep={activeStep}
                 isRunning={isRunning}
                 chartScope={chartScope}
+                showErrorBars={showErrorBars}
+                showFitCurve={showFitCurve}
                 height="100%"
                 enableZoom
               />

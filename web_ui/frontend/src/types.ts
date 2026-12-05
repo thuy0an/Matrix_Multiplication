@@ -30,6 +30,17 @@ export interface BenchmarkRecord {
   gflops: number;
   speedup: number;
   verified: boolean;
+  runs?: number;
+  minTime?: number;
+  maxTime?: number;
+  variance?: number;
+  stddev?: number;
+  cvPct?: number;
+  gflopsStd?: number;
+  memMb?: number;
+  runTimes?: number[];
+  isError?: boolean;
+  statusNote?: string;
 }
 
 export interface HardwareInfo {
@@ -38,11 +49,18 @@ export interface HardwareInfo {
   logical_cores: number;
   physical_cores: number;
   ram_gb: number;
+  free_ram_gb?: number;
+  l1d_cache_kb?: number;
+  l2_cache_kb?: number;
+  l3_cache_kb?: number;
   gpu: string;
   vram_mb: number;
   compute_cap: string;
   cuda_cores: number;
   has_gpu: boolean;
+  cuda_backend_enabled?: boolean | null;
+  cuda_ready?: boolean;
+  cuda_status?: string;
   binary_ready: boolean;
 }
 
@@ -74,6 +92,7 @@ export interface ExecutionPlan {
   algos?: AlgoKey[];
   gpu_only: boolean;
   has_gpu: boolean;
+  skipped_algos?: AlgoKey[];
   per_size: Record<string, number>;
   total_steps: number;
 }
@@ -87,6 +106,6 @@ export interface ActiveStep {
   startedAtMs: number;
 }
 
-export type MainTab = 'charts' | 'hybrid' | 'table';
+export type MainTab = 'charts' | 'analysis' | 'hybrid' | 'table';
 export type ChartMetric = 'live_split' | 'gflops' | 'time' | 'speedup' | 'threads' | 'grid';
 export type PresetId = 'quick' | 'gpu' | 'full' | 'custom';

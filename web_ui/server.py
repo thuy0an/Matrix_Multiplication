@@ -145,6 +145,41 @@ def get_binary_path() -> Path:
     return REPO_DIR / BINARY_NAME
 
 
+def probe_cuda_backend(binary: Path) -> Tuple[Optional[bool], str]:
+    if not binary.exists():
+        return None, "Chưa tìm thấy binary benchmark."
+
+    try:
+        result = subprocess.run(
+            [str(binary), "--capabilities"],
+            cwd=str(binary.parent),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "Binary chưa hỗ trợ kiểm tra năng lực CUDA; hãy build lại."
+    except OSError as exc:
+        return None, f"Không chạy được binary để kiểm tra CUDA: {exc}"
+
+    if result.returncode != 0:
+        return None, f"Kiểm tra năng lực CUDA thoát với mã {result.returncode}."
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None, "Binary trả về dữ liệu năng lực không hợp lệ; hãy build lại."
+
+    if not isinstance(payload, dict):
+        return None, "Binary trả về dữ liệu năng lực không hợp lệ; hãy build lại."
+    available = payload.get("cuda_backend_available")
+    if not isinstance(available, bool):
+        return None, "Binary chưa báo trạng thái CUDA; hãy build lại."
+    return available, "CUDA backend sẵn sàng." if available else "Binary hiện tại chưa được build với CUDA."
+
+
 def detect_hardware_info() -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "os": f"{platform.system()} {platform.release()}",
@@ -152,14 +187,46 @@ def detect_hardware_info() -> Dict[str, Any]:
         "logical_cores": os.cpu_count() or 1,
         "physical_cores": max(1, (os.cpu_count() or 2) // 2),
         "ram_gb": 0.0,
+        "free_ram_gb": 0.0,
+        "l1d_cache_kb": 32,
+        "l2_cache_kb": 512,
+        "l3_cache_kb": 16384,
         "gpu": "Không phát hiện GPU CUDA",
         "vram_mb": 0,
         "compute_cap": "",
         "cuda_cores": 0,
         "has_gpu": False,
+        "cuda_backend_enabled": None,
+        "cuda_ready": False,
+        "cuda_status": "",
         "binary_ready": get_binary_path().exists(),
         "repo_dir": str(REPO_DIR),
     }
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                info["ram_gb"] = round(stat.ullTotalPhys / (1024.0 ** 3), 2)
+                info["free_ram_gb"] = round(stat.ullAvailPhys / (1024.0 ** 3), 2)
+        except Exception:
+            pass
 
     if Path("/etc/os-release").exists():
         try:
@@ -188,8 +255,23 @@ def detect_hardware_info() -> Dict[str, Any]:
             m_ram = re.search(r"^MemTotal:\s*(\d+)\s+kB", text, re.MULTILINE)
             if m_ram:
                 info["ram_gb"] = round(int(m_ram.group(1)) / (1024 * 1024), 2)
+            m_avail = re.search(r"^MemAvailable:\s*(\d+)\s+kB", text, re.MULTILINE)
+            if m_avail:
+                info["free_ram_gb"] = round(int(m_avail.group(1)) / (1024 * 1024), 2)
         except OSError:
             pass
+
+    for idx_name, field in (("index0", "l1d_cache_kb"), ("index2", "l2_cache_kb"), ("index3", "l3_cache_kb")):
+        p = Path(f"/sys/devices/system/cpu/cpu0/cache/{idx_name}/size")
+        if p.exists():
+            try:
+                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.endswith(("K", "k")):
+                    info[field] = int(raw[:-1])
+                elif raw.endswith(("M", "m")):
+                    info[field] = int(raw[:-1]) * 1024
+            except Exception:
+                pass
 
     try:
         out = subprocess.check_output(
@@ -223,6 +305,13 @@ def detect_hardware_info() -> Dict[str, Any]:
                     info["cuda_cores"] = 2560
     except Exception:
         pass
+
+    cuda_enabled, cuda_status = probe_cuda_backend(get_binary_path())
+    info["cuda_backend_enabled"] = cuda_enabled
+    info["cuda_ready"] = bool(info["has_gpu"] and cuda_enabled is True)
+    info["cuda_status"] = (
+        "Không phát hiện GPU NVIDIA khả dụng." if not info["has_gpu"] else cuda_status
+    )
 
     return info
 
@@ -262,7 +351,22 @@ def parse_results_csv(csv_path: Path) -> List[Dict[str, Any]]:
                     gflops = float(row.get("HieuNang_GFLOPS") or 0.0)
                     speedup = float(row.get("TangToc_Speedup") or 1.0)
                     verified = "fail" not in (row.get("KiemDinh") or "PASSED").lower()
-                    if n_val > 0 and t_sec > 0:
+                    status_note = (row.get("TrangThai_Loi") or ("PASSED" if verified else "FAILED")).strip()
+                    is_error = any(tag in status_note.upper() for tag in ("OOM", "ERR", "QUA TAI", "LOI"))
+                    runs = int(float(row.get("SoLanChay_Runs") or 1))
+                    min_time = float(row.get("ThoiGian_Min_s") or t_sec)
+                    max_time = float(row.get("ThoiGian_Max_s") or t_sec)
+                    variance = float(row.get("PhuongSai_s2") or 0.0)
+                    stddev = float(row.get("DoLechChuan_s") or 0.0)
+                    cv_pct = float(row.get("BienThien_CV_Pct") or 0.0)
+                    gflops_std = float(row.get("GFLOPS_DoLech") or 0.0)
+                    mem_mb = float(row.get("BoNho_MB") or (3.0 * n_val * n_val * 8 / (1024 * 1024)))
+                    raw_samples = (row.get("ChiTiet_LanChay_s") or "").strip()
+                    run_times = [
+                        float(x) for x in raw_samples.split(";") if x.strip()
+                    ] if raw_samples else []
+
+                    if n_val > 0 and (t_sec > 0 or is_error):
                         records.append(
                             {
                                 "id": idx,
@@ -273,7 +377,18 @@ def parse_results_csv(csv_path: Path) -> List[Dict[str, Any]]:
                                 "time": t_sec,
                                 "gflops": gflops,
                                 "speedup": speedup,
-                                "verified": verified,
+                                "verified": verified and not is_error,
+                                "runs": runs,
+                                "minTime": min_time,
+                                "maxTime": max_time,
+                                "variance": variance,
+                                "stddev": stddev,
+                                "cvPct": cv_pct,
+                                "gflopsStd": gflops_std,
+                                "memMb": mem_mb,
+                                "runTimes": run_times,
+                                "isError": is_error,
+                                "statusNote": status_note,
                             }
                         )
                 except ValueError:
@@ -317,7 +432,7 @@ def build_execution_plan(
     sizes: List[int],
     threads: List[int],
     algos: List[str],
-    has_gpu: bool,
+    cuda_ready: bool,
     logical_cores: int,
 ) -> Dict[str, Any]:
     """Mirror src/main.cpp's run_standard_benchmark_suite step count (explicit -t honored for all N)."""
@@ -326,9 +441,9 @@ def build_execution_plan(
 
     algo_set = set(algos)
     cpu_parallel_cnt = sum(1 for k in ("omp_basic", "omp_l2_l3", "omp_bypass") if k in algo_set)
-    hybrid_cnt = 1 if ("hybrid" in algo_set and has_gpu) else 0
+    hybrid_cnt = 1 if ("hybrid" in algo_set and cuda_ready) else 0
     threaded_cnt = cpu_parallel_cnt + hybrid_cnt
-    cuda_cnt = sum(1 for k in ("cuda_global", "cuda_shared") if k in algo_set and has_gpu)
+    cuda_cnt = sum(1 for k in ("cuda_global", "cuda_shared") if k in algo_set and cuda_ready)
 
     per_size: Dict[str, int] = {}
     total = 0
@@ -348,7 +463,7 @@ def build_execution_plan(
         "threads": eff_threads,
         "algos": algos,
         "gpu_only": gpu_only,
-        "has_gpu": has_gpu,
+        "has_gpu": cuda_ready,
         "per_size": per_size,
         "total_steps": max(1, total),
     }
@@ -373,11 +488,21 @@ START_PROMPTS: List[Tuple[re.Pattern, str, str, str]] = [
     (re.compile(r"\+\s*CUDA Shared Memory Tiling\s*:"), "cuda_shared", "CUDA Shared Tiling", "compute"),
 ]
 
-# Completed result lines
-RE_SEQ_DONE = re.compile(r"Chay Tuan tu Baseline.*?Xong\s*\(([\d.]+)s,\s*([\d.]+)\s*GFLOPS\)")
-RE_ALGO_DONE = re.compile(
-    r"\+\s*(OpenMP Co ban|OpenMP Tiled L2\+L3|OpenMP Bypass L2|CPU \+ CUDA GPU|CUDA Global Memory|CUDA Shared Memory Tiling)\s*:\s*([\d.]+)s\s*\|\s*([\d.]+)\s*GFLOPS\s*\|\s*Speedup:\s*([\d.]+)x"
+# Completed result lines (hỗ trợ cả log cũ lẫn log mới kèm r, SD, Var, CV%)
+RE_SEQ_DONE = re.compile(
+    r"Chay Tuan tu Baseline.*?Xong\s*\(([\d.]+)s"
+    r"(?:\s*\|\s*r=(\d+)\s*\|\s*SD=([\d.]+)s\s*\|\s*Var=([\deE.+-]+)\s*\|\s*CV=([\d.]+)%)?"
+    r",\s*([\d.]+)\s*GFLOPS\)"
 )
+RE_ALGO_DONE = re.compile(
+    r"\+\s*(OpenMP Co ban|OpenMP Tiled L2\+L3|OpenMP Bypass L2|CPU \+ CUDA GPU|CUDA Global Memory|CUDA Shared Memory Tiling)\s*:\s*([\d.]+)s"
+    r"(?:\s*\(r=(\d+)\s*\|\s*SD=([\d.]+)s\s*\|\s*Var=([\deE.+-]+)\s*\|\s*CV=([\d.]+)%\))?"
+    r"\s*\|\s*([\d.]+)\s*GFLOPS\s*\|\s*Speedup:\s*([\d.]+)x"
+)
+RE_ALGO_ERR = re.compile(
+    r"\+\s*(OpenMP Co ban|OpenMP Tiled L2\+L3|OpenMP Bypass L2|CPU \+ CUDA GPU|CUDA Global Memory|CUDA Shared Memory Tiling)\s*:\s*LOI / QUA TAI\s*\((.+)\)"
+)
+RE_RAM_OOM = re.compile(r"\[QUA TAI RAM\]\s*(.+)")
 
 # Hybrid calibration lines
 RE_HYB_START = re.compile(r"Dang do hieu chinh ti le chia tai \((\d+) CPU \+ 1 GPU thread, Tile (\d+)\)")
@@ -453,7 +578,11 @@ def process_complete_line(job: BenchmarkJob, line: str) -> None:
         job.record_seq += 1
         job.active_step_emitted = None
         t_sec = float(m.group(1))
-        gflops = float(m.group(2))
+        runs = int(m.group(2)) if m.group(2) else 1
+        stddev = float(m.group(3)) if m.group(3) else 0.0
+        variance = float(m.group(4)) if m.group(4) else 0.0
+        cv_pct = float(m.group(5)) if m.group(5) else 0.0
+        gflops = float(m.group(6))
         if t_sec <= 0.0 and gflops > 0.0 and job.current_n > 0:
             t_sec = (2.0 * (job.current_n ** 3)) / (gflops * 1e9)
         job.events.put(
@@ -468,6 +597,11 @@ def process_complete_line(job: BenchmarkJob, line: str) -> None:
                     "gflops": gflops,
                     "speedup": 1.0,
                     "verified": True,
+                    "runs": runs,
+                    "stddev": stddev,
+                    "variance": variance,
+                    "cvPct": cv_pct,
+                    "memMb": round(3.0 * (job.current_n ** 2) * 8 / (1024 * 1024), 2),
                 },
                 "completed": job.completed_steps,
                 "total": job.plan["total_steps"],
@@ -481,8 +615,12 @@ def process_complete_line(job: BenchmarkJob, line: str) -> None:
         raw_name = m.group(1)
         key = detect_algo_key(raw_name)
         t_sec = float(m.group(2))
-        gflops = float(m.group(3))
-        speedup = float(m.group(4))
+        runs = int(m.group(3)) if m.group(3) else 1
+        stddev = float(m.group(4)) if m.group(4) else 0.0
+        variance = float(m.group(5)) if m.group(5) else 0.0
+        cv_pct = float(m.group(6)) if m.group(6) else 0.0
+        gflops = float(m.group(7))
+        speedup = float(m.group(8))
         if t_sec <= 0.0 and gflops > 0.0 and job.current_n > 0:
             t_sec = (2.0 * (job.current_n ** 3)) / (gflops * 1e9)
         threads = job.gpu_cuda_cores if key in ("cuda_global", "cuda_shared") else job.current_threads
@@ -501,6 +639,69 @@ def process_complete_line(job: BenchmarkJob, line: str) -> None:
                     "gflops": gflops,
                     "speedup": speedup,
                     "verified": True,
+                    "runs": runs,
+                    "stddev": stddev,
+                    "variance": variance,
+                    "cvPct": cv_pct,
+                    "memMb": round(3.0 * (job.current_n ** 2) * 8 / (1024 * 1024), 2),
+                },
+                "completed": job.completed_steps,
+                "total": job.plan["total_steps"],
+            }
+        )
+        return
+
+    # Algorithm overload / OOM error
+    m = RE_ALGO_ERR.search(line)
+    if m:
+        raw_name = m.group(1)
+        key = detect_algo_key(raw_name)
+        err_msg = m.group(2).strip()
+        threads = job.gpu_cuda_cores if key in ("cuda_global", "cuda_shared") else job.current_threads
+        job.completed_steps += 1
+        job.record_seq += 1
+        job.active_step_emitted = None
+        job.events.put(
+            {
+                "type": "record",
+                "record": {
+                    "id": job.record_seq,
+                    "n": job.current_n,
+                    "threads": threads,
+                    "key": key,
+                    "time": 0.0,
+                    "gflops": 0.0,
+                    "speedup": 0.0,
+                    "verified": False,
+                    "isError": True,
+                    "statusNote": err_msg,
+                    "memMb": round(3.0 * (job.current_n ** 2) * 8 / (1024 * 1024), 2),
+                },
+                "completed": job.completed_steps,
+                "total": job.plan["total_steps"],
+            }
+        )
+        return
+
+    m = RE_RAM_OOM.search(line)
+    if m:
+        err_msg = m.group(1).strip()
+        job.record_seq += 1
+        job.events.put(
+            {
+                "type": "record",
+                "record": {
+                    "id": job.record_seq,
+                    "n": job.current_n,
+                    "threads": job.current_threads,
+                    "key": "omp_basic",
+                    "time": 0.0,
+                    "gflops": 0.0,
+                    "speedup": 0.0,
+                    "verified": False,
+                    "isError": True,
+                    "statusNote": err_msg,
+                    "memMb": round(4.0 * (job.current_n ** 2) * 8 / (1024 * 1024), 2),
                 },
                 "completed": job.completed_steps,
                 "total": job.plan["total_steps"],
@@ -756,7 +957,7 @@ def api_run(req: RunRequest):
     if req.cuda_tile not in (16, 32):
         raise HTTPException(status_code=400, detail="cuda_tile chỉ nhận 16 hoặc 32.")
 
-    clean_sizes = sorted({n for n in req.sizes if 64 <= n <= 16384})
+    clean_sizes = sorted({n for n in req.sizes if 64 <= n <= 32768})
     clean_threads = sorted({t for t in req.threads if 1 <= t <= 128})
     if not clean_sizes or not clean_threads:
         raise HTTPException(status_code=400, detail="Danh sách N và Threads không hợp lệ.")
@@ -770,6 +971,23 @@ def api_run(req: RunRequest):
         selected_algos = ["hybrid", "cuda_global", "cuda_shared"]
     else:
         selected_algos = list(ALL_ALGOS)
+
+    hw = detect_hardware_info()
+    gpu_algos = {"hybrid", "cuda_global", "cuda_shared"}
+    skipped_algos = (
+        [algo for algo in selected_algos if algo in gpu_algos]
+        if not hw["cuda_ready"]
+        else []
+    )
+    selected_algos = [algo for algo in selected_algos if algo not in skipped_algos]
+    if not selected_algos:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{hw['cuda_status']} GPU CUDA và Hybrid không thể chạy với cấu hình hiện tại. "
+                "Hãy build binary bằng CUDA Toolkit/`nvcc` phù hợp rồi khởi động lại backend."
+            ),
+        )
 
     cwd = binary.parent
     if req.reset_hybrid_cfg:
@@ -796,14 +1014,14 @@ def api_run(req: RunRequest):
     if selected_algos != ALL_ALGOS:
         cmd.extend(["--algos", ",".join(selected_algos)])
 
-    hw = detect_hardware_info()
     plan = build_execution_plan(
         clean_sizes,
         clean_threads,
         selected_algos,
-        hw["has_gpu"],
+        hw["cuda_ready"],
         hw["logical_cores"],
     )
+    plan["skipped_algos"] = skipped_algos
 
     job_id = uuid.uuid4().hex[:12]
     job = BenchmarkJob(

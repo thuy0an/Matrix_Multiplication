@@ -48,8 +48,17 @@ struct BenchmarkRecord {
     int l2_tile = 0;                        // Kích thước khối L2 (Tile2)
     int l1_tile = 0;                        // Kích thước khối L1 (Tile1)
     int cuda_tile = 0;                      // Kích thước tile CUDA (mỗi chiều)
-    double time_sec = 0.0;                  // Thời gian thực thi (giây)
-    double time_ms = 0.0;                   // Thời gian thực thi (mili-giây)
+    int num_runs = 1;                       // Số lần thực thi lặp lại (R)
+    double time_sec = 0.0;                  // Thời gian trung bình (giây)
+    double time_ms = 0.0;                   // Thời gian trung bình (mili-giây)
+    double time_min_sec = 0.0;              // Thời gian nhỏ nhất (giây)
+    double time_max_sec = 0.0;              // Thời gian lớn nhất (giây)
+    double time_variance = 0.0;             // Phương sai mẫu thời gian s^2 (s^2)
+    double time_stddev = 0.0;               // Độ lệch chuẩn thời gian s (giây)
+    double cv_percent = 0.0;                // Hệ số biến thiên CV (%) = (s / mean) * 100
+    double gflops_stddev = 0.0;             // Độ lệch chuẩn hiệu năng (GFLOPS)
+    double memory_mb = 0.0;                 // Dung lượng 3 ma trận (MB)
+    std::vector<double> run_times_sec;      // Danh sách thời gian từng lần chạy (giây)
     uint64_t flops = 0;                     // Tổng số phép tính dấu chấm động (2 * N^3)
     double gflops = 0.0;                    // Tốc độ tính toán (GFLOPS = 10^9 FLOP/s)
     double speedup = 1.0;                   // Hệ số tăng tốc (Speedup = T_seq / T_par)
@@ -58,6 +67,8 @@ struct BenchmarkRecord {
     double estimated_cache_miss_reduction = 1.0; // Ước tính giảm thiểu trượt cache
     double max_error = 0.0;                 // Sai số tuyệt đối lớn nhất so với chuẩn
     bool verified = true;                   // Kết quả kiểm định đúng/sai
+    bool is_error = false;                  // Cờ vượt ngưỡng / quá tải / lỗi cấp phát
+    std::string status_note = "PASSED";     // Ghi chú trạng thái (PASSED / OOM_RAM / OOM_VRAM / ...)
     std::string timestamp;                  // Thời điểm ghi nhận
 };
 

@@ -4,6 +4,8 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <cmath>
+#include <algorithm>
 
 namespace {
     std::string escape_xml(const std::string& data) {
@@ -52,6 +54,17 @@ namespace {
             case AlgorithmType::CUDA_SHARED_MEMORY_TILING:  return "cuda_shared";
             default:                                        return "other";
         }
+    }
+
+    std::string join_run_times(const std::vector<double>& times) {
+        if (times.empty()) return "";
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(6);
+        for (size_t i = 0; i < times.size(); ++i) {
+            if (i > 0) ss << ";";
+            ss << times[i];
+        }
+        return ss.str();
     }
 }
 
@@ -202,13 +215,21 @@ bool ExcelExporter::exportToExcel(const std::string& filename,
     out << "   <Column ss:Width=\"100\"/>\n";  // Sai số cực đại
     out << "   <Column ss:Width=\"90\"/>\n";   // Kiểm định
     out << "   <Column ss:Width=\"140\"/>\n";  // Thời điểm chạy
+    out << "   <Column ss:Width=\"75\"/>\n";   // Số lần chạy (R)
+    out << "   <Column ss:Width=\"95\"/>\n";   // Min (s)
+    out << "   <Column ss:Width=\"95\"/>\n";   // Max (s)
+    out << "   <Column ss:Width=\"110\"/>\n";  // Phương sai (s²)
+    out << "   <Column ss:Width=\"105\"/>\n";  // Độ lệch chuẩn (s)
+    out << "   <Column ss:Width=\"85\"/>\n";   // CV (%)
+    out << "   <Column ss:Width=\"95\"/>\n";   // Bộ nhớ (MB)
+    out << "   <Column ss:Width=\"190\"/>\n";  // Chi tiết lần chạy (s)
 
     // Tiêu đề báo cáo
     out << "   <Row ss:Height=\"28\">\n";
-    out << "    <Cell ss:MergeAcross=\"18\" ss:StyleID=\"TitleStyle\"><Data ss:Type=\"String\">BÁO CÁO THỰC NGHIỆM: NHÂN MA TRẬN SONG SONG CPU VÀ CUDA GPU</Data></Cell>\n";
+    out << "    <Cell ss:MergeAcross=\"26\" ss:StyleID=\"TitleStyle\"><Data ss:Type=\"String\">BÁO CÁO THỰC NGHIỆM: NHÂN MA TRẬN SONG SONG CPU VÀ CUDA GPU (KÈM THỐNG KÊ &amp; NGƯỠNG GIỚI HẠN)</Data></Cell>\n";
     out << "   </Row>\n";
     out << "   <Row ss:Height=\"18\">\n";
-    out << "    <Cell ss:MergeAcross=\"18\" ss:StyleID=\"SubTitleStyle\"><Data ss:Type=\"String\">CPU: "
+    out << "    <Cell ss:MergeAcross=\"26\" ss:StyleID=\"SubTitleStyle\"><Data ss:Type=\"String\">CPU: "
         << escape_xml(hw.cpu_name) << " | GPU: " << escape_xml(hw.gpu_name)
         << " (Compute " << (hw.gpu_compute_major > 0
                                 ? std::to_string(hw.gpu_compute_major) + "." +
@@ -241,6 +262,14 @@ bool ExcelExporter::exportToExcel(const std::string& filename,
     out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Sai số cực đại</Data></Cell>\n";
     out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Kiểm định</Data></Cell>\n";
     out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Thời điểm</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Số lần chạy (R)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Min (s)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Max (s)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Phương sai (s²)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Độ lệch chuẩn (s)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">CV (%)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Bộ nhớ (MB)</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Chi tiết lần chạy (s)</Data></Cell>\n";
     out << "   </Row>\n";
 
     // Các dòng dữ liệu
@@ -272,8 +301,17 @@ bool ExcelExporter::exportToExcel(const std::string& filename,
         out << "    <Cell ss:StyleID=\"DataSpeedup\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(2) << r.amdahl_speedup << "</Data></Cell>\n";
         out << "    <Cell ss:StyleID=\"DataSpeedup\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(1) << r.estimated_cache_miss_reduction << "</Data></Cell>\n";
         out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::scientific << std::setprecision(2) << r.max_error << "</Data></Cell>\n";
-        out << "    <Cell ss:StyleID=\"DataPassed\"><Data ss:Type=\"String\">" << (r.verified ? "ĐẠT" : "KHÔNG ĐẠT") << "</Data></Cell>\n";
+        std::string status_label = r.is_error ? r.status_note : (r.verified ? "ĐẠT" : "KHÔNG ĐẠT");
+        out << "    <Cell ss:StyleID=\"DataPassed\"><Data ss:Type=\"String\">" << escape_xml(status_label) << "</Data></Cell>\n";
         out << "    <Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << escape_xml(r.timestamp) << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"Number\">" << r.num_runs << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(6) << r.time_min_sec << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(6) << r.time_max_sec << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::scientific << std::setprecision(3) << r.time_variance << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(6) << r.time_stddev << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeMs\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(2) << r.cv_percent << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeMs\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(2) << r.memory_mb << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">" << escape_xml(join_run_times(r.run_times_sec)) << "</Data></Cell>\n";
         out << "   </Row>\n";
     }
 
@@ -349,6 +387,99 @@ bool ExcelExporter::exportToExcel(const std::string& filename,
     out << "  </Table>\n";
     out << " </Worksheet>\n";
 
+    // 5. WORKSHEET 4: THỐNG KÊ MẪU, XẤP XỈ HÀM & NGƯỠNG GIỚI HẠN
+    out << " <Worksheet ss:Name=\"Thong_Ke_Va_Nguong\">\n";
+    out << "  <Table ss:DefaultRowHeight=\"20\">\n";
+    out << "   <Column ss:Width=\"230\"/>\n";
+    out << "   <Column ss:Width=\"120\"/>\n";
+    out << "   <Column ss:Width=\"110\"/>\n";
+    out << "   <Column ss:Width=\"110\"/>\n";
+    out << "   <Column ss:Width=\"130\"/>\n";
+    out << "   <Column ss:Width=\"180\"/>\n";
+    out << "   <Row ss:Height=\"26\">\n";
+    out << "    <Cell ss:MergeAcross=\"5\" ss:StyleID=\"TitleStyle\"><Data ss:Type=\"String\">PHÂN TÍCH XẤP XỈ HÀM T(N) = a * N^b VÀ NGƯỠNG GIỚI HẠN HỆ THỐNG</Data></Cell>\n";
+    out << "   </Row>\n";
+    out << "   <Row ss:Height=\"24\">\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Thuật toán</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Hệ số a</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Số mũ b</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Độ khớp R²</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Số mốc N</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Phương trình xấp xỉ</Data></Cell>\n";
+    out << "   </Row>\n";
+
+    std::map<std::string, std::map<int, double>> fit_map;
+    for (const auto& r : records) {
+        if (!r.is_error && r.time_sec > 0.0 && r.N > 0) {
+            auto& mp = fit_map[r.algo_name];
+            auto it = mp.find(r.N);
+            if (it == mp.end() || r.time_sec < it->second) mp[r.N] = r.time_sec;
+        }
+    }
+    for (const auto& kv : fit_map) {
+        if (kv.second.size() < 2) continue;
+        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        int m = static_cast<int>(kv.second.size());
+        for (const auto& pt : kv.second) {
+            double x = std::log(static_cast<double>(pt.first));
+            double y = std::log(pt.second);
+            sx += x; sy += y; sxx += x * x; sxy += x * y;
+        }
+        double denom = m * sxx - sx * sx;
+        if (std::abs(denom) < 1e-12) continue;
+        double b = (m * sxy - sx * sy) / denom;
+        double ln_a = (sy - b * sx) / m;
+        double a = std::exp(ln_a);
+        double mean_y = sy / m, ss_tot = 0.0, ss_res = 0.0;
+        for (const auto& pt : kv.second) {
+            double x = std::log(static_cast<double>(pt.first));
+            double y = std::log(pt.second);
+            double pred = ln_a + b * x;
+            ss_tot += (y - mean_y) * (y - mean_y);
+            ss_res += (y - pred) * (y - pred);
+        }
+        double r2 = (ss_tot > 1e-12) ? (1.0 - ss_res / ss_tot) : 1.0;
+        std::ostringstream eq;
+        eq << "T(N) = " << std::scientific << std::setprecision(2) << a << " * N^" << std::fixed << std::setprecision(3) << b;
+        out << "   <Row ss:Height=\"20\">\n";
+        out << "    <Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">" << escape_xml(kv.first) << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataTimeSec\"><Data ss:Type=\"Number\">" << std::scientific << std::setprecision(4) << a << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataSpeedup\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(4) << b << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataGflops\"><Data ss:Type=\"Number\">" << std::fixed << std::setprecision(4) << r2 << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"Number\">" << m << "</Data></Cell>\n";
+        out << "    <Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">" << escape_xml(eq.str()) << "</Data></Cell>\n";
+        out << "   </Row>\n";
+    }
+
+    auto max_n_bytes = [](double bytes, int mats) -> int {
+        if (bytes <= 0.0 || mats <= 0) return 0;
+        return static_cast<int>(std::floor(std::sqrt(bytes / (mats * sizeof(double)))));
+    };
+    const int n_l1 = max_n_bytes(hw.l1d_cache_kb * 1024.0, 3);
+    const int n_l2 = max_n_bytes(hw.l2_cache_kb * 1024.0, 3);
+    const int n_l3 = max_n_bytes(hw.l3_cache_kb * 1024.0, 3);
+    const int n_ram = (hw.free_ram_gb > 0.0) ? max_n_bytes(hw.free_ram_gb * 1024.0 * 1024.0 * 1024.0, 4) : 0;
+    const int n_vram = (hw.gpu_vram_mb > 0) ? max_n_bytes(hw.gpu_vram_mb * 1024.0 * 1024.0 * 0.90, 3) : 0;
+
+    out << "   <Row ss:Height=\"12\"/>\n";
+    out << "   <Row ss:Height=\"24\">\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Ngưỡng phần cứng</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Dung lượng</Data></Cell>\n";
+    out << "    <Cell ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Ngưỡng N giới hạn</Data></Cell>\n";
+    out << "    <Cell ss:MergeAcross=\"2\" ss:StyleID=\"HeaderStyle\"><Data ss:Type=\"String\">Hệ quả hiệu năng / Quá tải</Data></Cell>\n";
+    out << "   </Row>\n";
+    out << "   <Row><Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">L1 Data Cache (3 ma trận)</Data></Cell><Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << hw.l1d_cache_kb << " KB/core</Data></Cell><Cell ss:StyleID=\"DataInteger\"><Data ss:Type=\"Number\">" << n_l1 << "</Data></Cell><Cell ss:MergeAcross=\"2\" ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Vượt ngưỡng tràn L1, tăng truy xuất L2</Data></Cell></Row>\n";
+    out << "   <Row><Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">L2 Cache (3 ma trận)</Data></Cell><Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << hw.l2_cache_kb << " KB/core</Data></Cell><Cell ss:StyleID=\"DataInteger\"><Data ss:Type=\"Number\">" << n_l2 << "</Data></Cell><Cell ss:MergeAcross=\"2\" ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Vượt ngưỡng tràn L2, phụ thuộc L3 Shared</Data></Cell></Row>\n";
+    out << "   <Row><Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">L3 Shared Cache (3 ma trận)</Data></Cell><Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << (hw.l3_cache_kb / 1024) << " MB</Data></Cell><Cell ss:StyleID=\"DataInteger\"><Data ss:Type=\"Number\">" << n_l3 << "</Data></Cell><Cell ss:MergeAcross=\"2\" ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Nghẽn băng thông RAM DDR nếu không Tiling</Data></Cell></Row>\n";
+    if (n_ram > 0) {
+        out << "   <Row><Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Host RAM khả dụng (4 ma trận)</Data></Cell><Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << std::fixed << std::setprecision(2) << hw.free_ram_gb << " GB</Data></Cell><Cell ss:StyleID=\"DataInteger\"><Data ss:Type=\"Number\">" << n_ram << "</Data></Cell><Cell ss:MergeAcross=\"2\" ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Quá tải tràn RAM / OOM_RAM nếu vượt N này</Data></Cell></Row>\n";
+    }
+    if (n_vram > 0) {
+        out << "   <Row><Cell ss:StyleID=\"DataText\"><Data ss:Type=\"String\">GPU VRAM (3 ma trận + 10% context)</Data></Cell><Cell ss:StyleID=\"DataCenter\"><Data ss:Type=\"String\">" << hw.gpu_vram_mb << " MB</Data></Cell><Cell ss:StyleID=\"DataInteger\"><Data ss:Type=\"Number\">" << n_vram << "</Data></Cell><Cell ss:MergeAcross=\"2\" ss:StyleID=\"DataText\"><Data ss:Type=\"String\">Lỗi cudaMalloc Out-of-Memory (OOM_VRAM) khi vượt</Data></Cell></Row>\n";
+    }
+    out << "  </Table>\n";
+    out << " </Worksheet>\n";
+
     out << "</Workbook>\n";
     out.close();
     return true;
@@ -368,9 +499,11 @@ bool ExcelExporter::exportToCSV(const std::string& filename,
     // Tiêu đề cột
     out << "STT,KichThuoc_N,SoLuong_Luong_q,ThuatToan,Khoi_L3_Tile,Khoi_L2_Tile,Khoi_L1_Tile,CUDA_Block_Tile,"
         << "ThoiGian_s,ThoiGian_ms,Tong_FLOP,HieuNang_GFLOPS,TangToc_Speedup,HieuSuat_Efficiency_Pct,"
-        << "Amdahl_LyThuyet,Giam_Cache_Miss_Ratio,SaiSo_CucDai,KiemDinh,ThoiDiem\n";
+        << "Amdahl_LyThuyet,Giam_Cache_Miss_Ratio,SaiSo_CucDai,KiemDinh,ThoiDiem,"
+        << "SoLanChay_Runs,ThoiGian_Min_s,ThoiGian_Max_s,PhuongSai_s2,DoLechChuan_s,BienThien_CV_Pct,GFLOPS_DoLech,BoNho_MB,TrangThai_Loi,ChiTiet_LanChay_s\n";
 
     for (const auto& r : records) {
+        std::string status = r.is_error ? r.status_note : (r.verified ? "PASSED" : "FAILED");
         out << r.id << ","
             << r.N << ","
             << r.threads << ","
@@ -389,7 +522,17 @@ bool ExcelExporter::exportToCSV(const std::string& filename,
             << std::fixed << std::setprecision(1) << r.estimated_cache_miss_reduction << ","
             << std::scientific << std::setprecision(2) << r.max_error << ","
             << (r.verified ? "PASSED" : "FAILED") << ","
-            << "\"" << r.timestamp << "\"\n";
+            << "\"" << r.timestamp << "\","
+            << r.num_runs << ","
+            << std::fixed << std::setprecision(6) << r.time_min_sec << ","
+            << std::fixed << std::setprecision(6) << r.time_max_sec << ","
+            << std::scientific << std::setprecision(4) << r.time_variance << ","
+            << std::fixed << std::setprecision(6) << r.time_stddev << ","
+            << std::fixed << std::setprecision(2) << r.cv_percent << ","
+            << std::fixed << std::setprecision(2) << r.gflops_stddev << ","
+            << std::fixed << std::setprecision(2) << r.memory_mb << ","
+            << "\"" << status << "\","
+            << "\"" << join_run_times(r.run_times_sec) << "\"\n";
     }
 
     out.close();
@@ -572,8 +715,16 @@ bool ExcelExporter::exportToHTMLChart(const std::string& filename,
     <div class="card-head"><h2>5. Bảng đối chiếu phương pháp tối ưu qua từng mốc N</h2></div>
     <div id="milestoneTable"></div>
   </div>
+  <div class="card" style="margin-bottom:18px;">
+    <div class="card-head"><h2>6. Thống kê lặp (Số lần chạy, Trung bình, Phương sai, Độ lệch) &amp; Xấp xỉ hàm T(N) = a·Nᵇ</h2></div>
+    <div id="statsRegressionBox"></div>
+  </div>
+  <div class="card" style="margin-bottom:18px;">
+    <div class="card-head"><h2>7. Ngưỡng giới hạn phần cứng (Cache Spill, RAM &amp; GPU VRAM Overload)</h2></div>
+    <div id="thresholdBox"></div>
+  </div>
   <div class="card">
-    <div class="card-head"><h2>6. Đánh giá Ưu điểm &amp; Nhược điểm từng phương pháp</h2></div>
+    <div class="card-head"><h2>8. Đánh giá Ưu điểm &amp; Nhược điểm từng phương pháp</h2></div>
     <div class="pros-grid" id="prosGrid"></div>
   </div>
 </div>
@@ -586,6 +737,7 @@ bool ExcelExporter::exportToHTMLChart(const std::string& filename,
         << "  os: \"" << escape_json(hw.os_name) << "\",\n"
         << "  compiler: \"" << escape_json(hw.compiler_info) << "\",\n"
         << "  ram_gb: " << std::fixed << std::setprecision(2) << hw.total_ram_gb << ",\n"
+        << "  free_ram_gb: " << std::fixed << std::setprecision(2) << hw.free_ram_gb << ",\n"
         << "  cpu: \"" << escape_json(hw.cpu_name) << "\",\n"
         << "  cores: " << hw.physical_cores << ",\n"
         << "  logical: " << hw.logical_processors << ",\n"
@@ -606,11 +758,21 @@ bool ExcelExporter::exportToHTMLChart(const std::string& filename,
             << ", threads:" << r.threads
             << ", algo:\"" << escape_json(r.algo_name) << "\""
             << ", key:\"" << algo_key_str(r.algo_type) << "\""
+            << ", runs:" << r.num_runs
             << ", time:" << std::fixed << std::setprecision(6) << r.time_sec
+            << ", min:" << std::fixed << std::setprecision(6) << r.time_min_sec
+            << ", max:" << std::fixed << std::setprecision(6) << r.time_max_sec
+            << ", var:" << std::scientific << std::setprecision(3) << r.time_variance
+            << ", std:" << std::fixed << std::setprecision(6) << r.time_stddev
+            << ", cv:" << std::fixed << std::setprecision(2) << r.cv_percent
             << ", gflops:" << std::fixed << std::setprecision(3) << r.gflops
+            << ", gstd:" << std::fixed << std::setprecision(3) << r.gflops_stddev
+            << ", mem_mb:" << std::fixed << std::setprecision(2) << r.memory_mb
             << ", speedup:" << std::fixed << std::setprecision(3) << r.speedup
             << ", eff:" << std::fixed << std::setprecision(2) << r.efficiency
             << ", verified:" << (r.verified ? "true" : "false")
+            << ", err:" << (r.is_error ? "true" : "false")
+            << ", note:\"" << escape_json(r.status_note) << "\""
             << "}" << (i + 1 < records.size() ? "," : "") << "\n";
     }
     out << "];\n";
@@ -783,9 +945,12 @@ function drawGroupedBarChart(canvasId, legendId, valueField, yLabel, isLog, unit
       }
 
       const tag = ALGO_META[item.k].group === "gpu" ? "GPU" : `${item.rec.threads}T`;
+      const statLine = item.rec.runs > 1
+        ? `<br>Lần chạy: <b>${item.rec.runs}</b> | SD: ${fmt(item.rec.std*1000,2)}ms | Var: ${item.rec.var.toExponential(2)} | CV: ${fmt(item.rec.cv,2)}%`
+        : "";
       hitRegions[canvasId].push({
         x: bx, y: by, w: bw, h: bh,
-        html: `<b>${ALGO_META[item.k].name}</b> (N=${n}, ${tag})<br>${yLabel}: <b>${fmt(v, valueField==="time"?4:2)}${unitSuffix}</b><br>Speedup: ${fmt(item.rec.speedup,2)}x | ${fmt(item.rec.gflops,2)} GFLOPS`
+        html: `<b>${ALGO_META[item.k].name}</b> (N=${n}, ${tag})<br>${yLabel}: <b>${fmt(v, valueField==="time"?4:2)}${unitSuffix}</b><br>Speedup: ${fmt(item.rec.speedup,2)}x | ${fmt(item.rec.gflops,2)} GFLOPS${statLine}`
       });
     });
 
@@ -940,6 +1105,47 @@ function renderComparisonAndProsCons() {
   });
   rowsHtml += "</tbody></table>";
   document.getElementById("milestoneTable").innerHTML = rowsHtml;
+
+  // Bảng thống kê lặp & xấp xỉ hàm T(N) = a * N^b
+  let regRows = [];
+  presentKeys.forEach(k => {
+    const pts = uniqueN.map(n => getBestPerNAndKey(n, k)).filter(r => r && !r.err && r.time > 0);
+    if (pts.length >= 2) {
+      let sx=0, sy=0, sxx=0, sxy=0, m=pts.length;
+      pts.forEach(p => { const x=Math.log(p.n), y=Math.log(p.time); sx+=x; sy+=y; sxx+=x*x; sxy+=x*y; });
+      const den = m*sxx - sx*sx;
+      if (Math.abs(den) > 1e-12) {
+        const b = (m*sxy - sx*sy)/den, lna = (sy - b*sx)/m, a = Math.exp(lna);
+        const my = sy/m; let sst=0, ssr=0;
+        pts.forEach(p => { const x=Math.log(p.n), y=Math.log(p.time); sst+=(y-my)**2; ssr+=(y-(lna+b*x))**2; });
+        const r2 = sst > 1e-12 ? 1 - ssr/sst : 1;
+        regRows.push(`<tr><td><b style="color:${ALGO_META[k].color}">${ALGO_META[k].name}</b></td><td><code>T(N) = ${a.toExponential(2)} · N^${b.toFixed(3)}</code></td><td><b>${r2.toFixed(4)}</b></td><td>${pts.length} mốc N</td></tr>`);
+      }
+    }
+  });
+  let statHtml = `<table><thead><tr><th>Thuật toán</th><th>N</th><th>Luồng</th><th>Số lần (R)</th><th>TB (ms)</th><th>Độ lệch ±SD (ms)</th><th>Phương sai (s²)</th><th>CV (%)</th><th>Trạng thái</th></tr></thead><tbody>`;
+  BENCH_DATA.forEach(d => {
+    statHtml += `<tr><td>${ALGO_META[d.key]?.name || d.algo}</td><td>${d.n}</td><td>${d.threads}</td><td><b>${d.runs||1}</b></td><td>${fmt(d.time*1000,2)}</td><td>${fmt((d.std||0)*1000,3)}</td><td>${Number(d.var||0).toExponential(2)}</td><td>${fmt(d.cv||0,2)}%</td><td>${d.err ? '<span style="color:#dc2626;font-weight:700">'+d.note+'</span>' : 'PASSED'}</td></tr>`;
+  });
+  statHtml += `</tbody></table>`;
+  if (regRows.length) {
+    statHtml += `<h3 style="margin:14px 0 6px;font-size:14px">Phương trình xấp xỉ hồi quy Log-Log T(N) = a·Nᵇ</h3><table><thead><tr><th>Thuật toán</th><th>Phương trình xấp xỉ</th><th>Hệ số R²</th><th>Số điểm</th></tr></thead><tbody>${regRows.join("")}</tbody></table>`;
+  }
+  document.getElementById("statsRegressionBox").innerHTML = statHtml;
+
+  const maxNCalc = (bytes, mats) => bytes > 0 ? Math.floor(Math.sqrt(bytes / (mats * 8))) : 0;
+  const nL1 = maxNCalc(HW_INFO.l1 * 1024, 3);
+  const nL2 = maxNCalc(HW_INFO.l2 * 1024, 3);
+  const nL3 = maxNCalc(HW_INFO.l3 * 1024 * 1024, 3);
+  const nRam = maxNCalc((HW_INFO.free_ram_gb || HW_INFO.ram_gb) * 1024**3, 4);
+  const nVram = maxNCalc(HW_INFO.vram_mb * 1024**2 * 0.9, 3);
+  document.getElementById("thresholdBox").innerHTML = `<table><thead><tr><th>Tầng bộ nhớ / Tài nguyên</th><th>Dung lượng</th><th>Ngưỡng N giới hạn</th><th>Ý nghĩa thực nghiệm</th></tr></thead><tbody>
+    <tr><td>L1 Data Cache (3 ma trận)</td><td>${HW_INFO.l1} KB/core</td><td><b>N &gt; ${nL1}</b></td><td>Bắt đầu tràn L1 Cache</td></tr>
+    <tr><td>L2 Cache (3 ma trận)</td><td>${HW_INFO.l2} KB/core</td><td><b>N &gt; ${nL2}</b></td><td>Bắt đầu tràn L2 Cache</td></tr>
+    <tr><td>L3 Shared Cache (3 ma trận)</td><td>${HW_INFO.l3} MB</td><td><b>N &gt; ${nL3}</b></td><td>Nghẽn băng thông RAM DDR nếu không Tiling</td></tr>
+    <tr><td>Host RAM (4 ma trận)</td><td>${HW_INFO.free_ram_gb || HW_INFO.ram_gb} GB</td><td><b>N_max ≈ ${nRam || "—"}</b></td><td>Quá tải bộ nhớ chính / OOM_RAM</td></tr>
+    <tr><td>GPU VRAM (3 ma trận)</td><td>${HW_INFO.vram_mb} MB</td><td><b>N_max ≈ ${nVram || "—"}</b></td><td>Lỗi cấp phát CUDA Out-of-Memory (OOM_VRAM)</td></tr>
+  </tbody></table>`;
 
   document.getElementById("prosGrid").innerHTML = presentKeys.map(k => {
     const recs = BENCH_DATA.filter(d => d.key === k);

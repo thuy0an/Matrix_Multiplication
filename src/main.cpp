@@ -13,8 +13,11 @@
 #include <ctime>
 #include <omp.h>
 #include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <thread>
 #include <fstream>
+#include <map>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -386,6 +389,199 @@ void print_banner(const HardwareInfo &hw)
     std::cout << "================================================================================\n\n";
 }
 
+// Tính toán thống kê mẫu từ danh sách thời gian các lần chạy
+void compute_run_statistics(BenchmarkRecord &rec, const std::vector<double> &times)
+{
+    rec.run_times_sec = times;
+    rec.num_runs = static_cast<int>(times.size());
+    if (times.empty())
+    {
+        rec.time_sec = 0.0;
+        rec.time_ms = 0.0;
+        rec.time_min_sec = 0.0;
+        rec.time_max_sec = 0.0;
+        rec.time_variance = 0.0;
+        rec.time_stddev = 0.0;
+        rec.cv_percent = 0.0;
+        rec.gflops = 0.0;
+        rec.gflops_stddev = 0.0;
+        return;
+    }
+
+    double sum = std::accumulate(times.begin(), times.end(), 0.0);
+    double mean = sum / static_cast<double>(times.size());
+    auto mm = std::minmax_element(times.begin(), times.end());
+
+    double var = 0.0;
+    double gflops_var = 0.0;
+    if (times.size() > 1)
+    {
+        double sq_diff = 0.0;
+        std::vector<double> g_vals;
+        g_vals.reserve(times.size());
+        for (double t : times)
+        {
+            double d = t - mean;
+            sq_diff += d * d;
+            g_vals.push_back((t > 0.0) ? (static_cast<double>(rec.flops) / (t * 1e9)) : 0.0);
+        }
+        var = sq_diff / static_cast<double>(times.size() - 1);
+
+        double g_mean = std::accumulate(g_vals.begin(), g_vals.end(), 0.0) / static_cast<double>(g_vals.size());
+        double g_sq = 0.0;
+        for (double g : g_vals)
+        {
+            double dg = g - g_mean;
+            g_sq += dg * dg;
+        }
+        gflops_var = g_sq / static_cast<double>(g_vals.size() - 1);
+    }
+
+    rec.time_sec = mean;
+    rec.time_ms = mean * 1000.0;
+    rec.time_min_sec = *mm.first;
+    rec.time_max_sec = *mm.second;
+    rec.time_variance = var;
+    rec.time_stddev = std::sqrt(std::max(0.0, var));
+    rec.cv_percent = (mean > 0.0) ? (rec.time_stddev / mean) * 100.0 : 0.0;
+    rec.gflops = (mean > 0.0) ? (static_cast<double>(rec.flops) / (mean * 1e9)) : 0.0;
+    rec.gflops_stddev = std::sqrt(std::max(0.0, gflops_var));
+}
+
+// Định dạng chuỗi thống kê thời gian cho console (tránh lặp code in log)
+std::string format_record_console(const BenchmarkRecord &r)
+{
+    std::ostringstream ss;
+    if (r.is_error)
+    {
+        ss << "LOI / QUA TAI (" << r.status_note << ")";
+        return ss.str();
+    }
+    ss << std::fixed << std::setprecision(4) << r.time_sec << "s"
+       << " (r=" << r.num_runs
+       << " | SD=" << std::fixed << std::setprecision(4) << r.time_stddev << "s"
+       << " | Var=" << std::scientific << std::setprecision(2) << r.time_variance
+       << " | CV=" << std::fixed << std::setprecision(2) << r.cv_percent << "%)"
+       << " | " << std::fixed << std::setprecision(1) << r.gflops << " GFLOPS"
+       << " | Speedup: " << std::fixed << std::setprecision(2) << r.speedup << "x";
+    return ss.str();
+}
+
+// Phân tích ngưỡng giới hạn hệ thống và xấp xỉ hàm T(N) = a * N^b
+void print_threshold_and_regression_summary(const HardwareInfo &hw,
+                                            const std::vector<BenchmarkRecord> &records)
+{
+    std::cout << "\n================================================================================\n";
+    std::cout << "          PHAN TICH NGUONG GIOI HAN HE THONG & XAP XI HAM THUC NGHIEM           \n";
+    std::cout << "================================================================================\n";
+
+    auto max_n_for_bytes = [](double budget_bytes, int matrices_count) -> int {
+        if (budget_bytes <= 0.0 || matrices_count <= 0) return 0;
+        return static_cast<int>(std::floor(std::sqrt(budget_bytes / (matrices_count * sizeof(double)))));
+    };
+
+    const int n_l1 = max_n_for_bytes(hw.l1d_cache_kb * 1024.0, 3);
+    const int n_l2 = max_n_for_bytes(hw.l2_cache_kb * 1024.0, 3);
+    const int n_l3 = max_n_for_bytes(hw.l3_cache_kb * 1024.0, 3);
+    const int n_ram = (hw.free_ram_gb > 0.0) ? max_n_for_bytes(hw.free_ram_gb * 1024.0 * 1024.0 * 1024.0, 4) : 0;
+    const int n_vram = (hw.gpu_vram_mb > 0) ? max_n_for_bytes(hw.gpu_vram_mb * 1024.0 * 1024.0 * 0.90, 3) : 0;
+
+    std::cout << " [1] NGUONG TRAN BO NHO DEM & QUA TAI TAI NGUYEN (3 ma tran = 24 * N^2 bytes):\n";
+    std::cout << "     - Tran L1 Data Cache (" << hw.l1d_cache_kb << " KB/core) : N > " << n_l1 << "\n";
+    std::cout << "     - Tran L2 Cache      (" << hw.l2_cache_kb << " KB/core) : N > " << n_l2 << "\n";
+    std::cout << "     - Tran L3 Shared     (" << (hw.l3_cache_kb / 1024) << " MB)       : N > " << n_l3 << " (Bat dau nghẽn bang thong RAM DDR)\n";
+    if (n_ram > 0)
+    {
+        std::cout << "     - Gioi han RAM (4 ma tran)         : N_max ~ " << n_ram
+                  << " (RAM kha dung: " << std::fixed << std::setprecision(2) << hw.free_ram_gb << " GB)\n";
+    }
+    if (n_vram > 0)
+    {
+        std::cout << "     - Gioi han GPU VRAM (3 ma tran)    : N_max ~ " << n_vram
+                  << " (VRAM: " << hw.gpu_vram_mb << " MB, du phong 10% context)\n";
+    }
+
+    // Xấp xỉ hàm T(N) = a * N^b bằng hồi quy tuyến tính log-log theo thuật toán (lấy cấu hình nhanh nhất mỗi N)
+    std::map<std::string, std::map<int, double>> best_time_by_algo_n;
+    int error_count = 0;
+    for (const auto &r : records)
+    {
+        if (r.is_error)
+        {
+            error_count++;
+            continue;
+        }
+        if (r.time_sec > 0.0 && r.N > 0)
+        {
+            auto &mp = best_time_by_algo_n[r.algo_name];
+            auto it = mp.find(r.N);
+            if (it == mp.end() || r.time_sec < it->second)
+            {
+                mp[r.N] = r.time_sec;
+            }
+        }
+    }
+
+    std::cout << "\n [2] XAP XI HAM THOI GIAN T(N) = a * N^b (HOI QUY LOG-LOG):\n";
+    bool any_fit = false;
+    for (const auto &kv : best_time_by_algo_n)
+    {
+        if (kv.second.size() < 2) continue;
+        any_fit = true;
+        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        int m = static_cast<int>(kv.second.size());
+        for (const auto &pt : kv.second)
+        {
+            double x = std::log(static_cast<double>(pt.first));
+            double y = std::log(pt.second);
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+        }
+        double denom = m * sxx - sx * sx;
+        if (std::abs(denom) < 1e-12) continue;
+        double b = (m * sxy - sx * sy) / denom;
+        double ln_a = (sy - b * sx) / m;
+        double a = std::exp(ln_a);
+
+        double mean_y = sy / m;
+        double ss_tot = 0.0, ss_res = 0.0;
+        for (const auto &pt : kv.second)
+        {
+            double x = std::log(static_cast<double>(pt.first));
+            double y = std::log(pt.second);
+            double pred = ln_a + b * x;
+            ss_tot += (y - mean_y) * (y - mean_y);
+            ss_res += (y - pred) * (y - pred);
+        }
+        double r2 = (ss_tot > 1e-12) ? (1.0 - ss_res / ss_tot) : 1.0;
+
+        std::cout << "     - " << std::left << std::setw(28) << kv.first
+                  << ": T(N) = " << std::scientific << std::setprecision(2) << a
+                  << " * N^" << std::fixed << std::setprecision(3) << b
+                  << "  (R^2 = " << std::setprecision(4) << r2 << ")\n";
+    }
+    if (!any_fit)
+    {
+        std::cout << "     (Can it nhat 2 moc N khac nhau de xap xi ham thuc nghiem)\n";
+    }
+
+    if (error_count > 0)
+    {
+        std::cout << "\n [3] CAC DIEM QUA TAI / LOI DA GHI NHAN (" << error_count << "):\n";
+        for (const auto &r : records)
+        {
+            if (r.is_error)
+            {
+                std::cout << "     ! N=" << r.N << " | " << r.algo_name << " (" << r.threads << "T): "
+                          << r.status_note << "\n";
+            }
+        }
+    }
+    std::cout << "================================================================================\n\n";
+}
+
 // In bang ket qua console
 void print_records_table(const std::vector<BenchmarkRecord> &records)
 {
@@ -395,46 +591,47 @@ void print_records_table(const std::vector<BenchmarkRecord> &records)
         return;
     }
     std::cout << "\n"
-              << std::string(115, '-') << "\n";
+              << std::string(138, '-') << "\n";
     std::cout << std::left
-              << std::setw(5) << "STT"
-              << std::setw(8) << "N"
-              << std::setw(8) << "Luong"
-              << std::setw(28) << "Thuat toan"
-              << std::setw(14) << "Thoi gian(s)"
-              << std::setw(12) << "GFLOPS"
-              << std::setw(12) << "Speedup"
-              << std::setw(12) << "Hieu suat"
-              << std::setw(12) << "Kiem dinh"
+              << std::setw(4) << "STT"
+              << std::setw(7) << "N"
+              << std::setw(7) << "Luong"
+              << std::setw(25) << "Thuat toan"
+              << std::setw(5) << "Lan"
+              << std::setw(12) << "TB(s)"
+              << std::setw(11) << "SD(ms)"
+              << std::setw(12) << "Var(s^2)"
+              << std::setw(9) << "CV(%)"
+              << std::setw(11) << "GFLOPS"
+              << std::setw(10) << "Speedup"
+              << std::setw(16) << "Trang thai"
               << "\n";
-    std::cout << std::string(115, '-') << "\n";
+    std::cout << std::string(138, '-') << "\n";
 
     for (const auto &r : records)
     {
-        std::ostringstream ss_sp, ss_ef;
+        std::ostringstream ss_sp, ss_var;
         ss_sp << std::fixed << std::setprecision(2) << r.speedup << "x";
-        if (r.efficiency < 1.0)
-        {
-            ss_ef << std::fixed << std::setprecision(2) << r.efficiency << "%";
-        }
-        else
-        {
-            ss_ef << std::fixed << std::setprecision(1) << r.efficiency << "%";
-        }
+        ss_var << std::scientific << std::setprecision(2) << r.time_variance;
+        std::string status = r.is_error ? r.status_note : (r.verified ? "DAT (OK)" : "LOI_SAISO");
+        if (status.length() > 15) status = status.substr(0, 12) + "...";
 
         std::cout << std::left
-                  << std::setw(5) << r.id
-                  << std::setw(8) << r.N
-                  << std::setw(8) << r.threads
-                  << std::setw(28) << (r.algo_name.length() > 27 ? r.algo_name.substr(0, 24) + "..." : r.algo_name)
-                  << std::fixed << std::setprecision(5) << std::setw(14) << r.time_sec
-                  << std::fixed << std::setprecision(2) << std::setw(12) << r.gflops
-                  << std::setw(12) << ss_sp.str()
-                  << std::setw(12) << ss_ef.str()
-                  << std::setw(12) << (r.verified ? "DAT (OK)" : "LOI")
+                  << std::setw(4) << r.id
+                  << std::setw(7) << r.N
+                  << std::setw(7) << r.threads
+                  << std::setw(25) << (r.algo_name.length() > 24 ? r.algo_name.substr(0, 21) + "..." : r.algo_name)
+                  << std::setw(5) << r.num_runs
+                  << std::fixed << std::setprecision(5) << std::setw(12) << r.time_sec
+                  << std::fixed << std::setprecision(3) << std::setw(11) << (r.time_stddev * 1000.0)
+                  << std::setw(12) << ss_var.str()
+                  << std::fixed << std::setprecision(2) << std::setw(9) << r.cv_percent
+                  << std::fixed << std::setprecision(2) << std::setw(11) << r.gflops
+                  << std::setw(10) << ss_sp.str()
+                  << std::setw(16) << status
                   << "\n";
     }
-    std::cout << std::string(115, '-') << "\n\n";
+    std::cout << std::string(138, '-') << "\n\n";
 }
 
 // Chạy một thử nghiệm đơn lẻ và trả về BenchmarkRecord (hỗ trợ num_runs lần lặp lấy trung bình)
@@ -462,39 +659,63 @@ BenchmarkRecord run_single_test(int test_id, int N, int threads,
         rec.cuda_tile = cuda_tile;
     }
     rec.flops = 2ULL * N * N * N;
+    rec.memory_mb = 3.0 * static_cast<double>(N) * N * sizeof(double) / (1024.0 * 1024.0);
     rec.timestamp = get_current_timestamp();
 
-    // Đo thời gian chính xác cao qua num_runs lần lặp lấy trung bình (Loại trừ nhiễu OS)
+    // Đo thời gian chính xác cao qua num_runs lần lặp để tính trung bình, phương sai & độ lệch chuẩn
     int actual_runs = std::max(1, num_runs);
-    if (type == AlgorithmType::HETEROGENEOUS_OMP_CUDA ||
-        type == AlgorithmType::CUDA_GLOBAL_MEMORY ||
-        type == AlgorithmType::CUDA_SHARED_MEMORY_TILING)
+    rec.num_runs = actual_runs;
+    std::vector<double> run_times;
+    run_times.reserve(actual_runs);
+
+    try
     {
-        run_algorithm(type, A, B, C, threads, bs_l3, bs_l2, bs_l1, cuda_tile);
+        if (type == AlgorithmType::HETEROGENEOUS_OMP_CUDA ||
+            type == AlgorithmType::CUDA_GLOBAL_MEMORY ||
+            type == AlgorithmType::CUDA_SHARED_MEMORY_TILING)
+        {
+            run_algorithm(type, A, B, C, threads, bs_l3, bs_l2, bs_l1, cuda_tile);
+        }
+        for (int r = 0; r < actual_runs; ++r)
+        {
+            auto t_start = std::chrono::steady_clock::now();
+            run_algorithm(type, A, B, C, threads, bs_l3, bs_l2, bs_l1, cuda_tile);
+            auto t_end = std::chrono::steady_clock::now();
+            double dt = std::chrono::duration<double>(t_end - t_start).count();
+            run_times.push_back(std::max(1e-6, dt));
+        }
     }
-    double total_time = 0.0;
-    for (int r = 0; r < actual_runs; ++r)
+    catch (const std::exception &e)
     {
-        double t_start = omp_get_wtime();
-        run_algorithm(type, A, B, C, threads, bs_l3, bs_l2, bs_l1, cuda_tile);
-        double t_end = omp_get_wtime();
-        total_time += (t_end - t_start);
+        rec.is_error = true;
+        rec.verified = false;
+        std::string msg = e.what();
+        if (msg.find("out of memory") != std::string::npos || msg.find("cudaMalloc") != std::string::npos)
+        {
+            rec.status_note = "OOM_VRAM: " + msg;
+        }
+        else
+        {
+            rec.status_note = msg;
+        }
+        compute_run_statistics(rec, {});
+        return rec;
     }
 
-    rec.time_sec = total_time / actual_runs;
-    rec.time_ms = rec.time_sec * 1000.0;
-    rec.gflops = (rec.time_sec > 0) ? (static_cast<double>(rec.flops) / (rec.time_sec * 1e9)) : 0.0;
+    compute_run_statistics(rec, run_times);
 
     // Kiểm định kết quả bằng Sai số tương đối theo chuẩn Frobenius: ||C - ref||_F / ||ref||_F < 1e-5
     if (ref_C != nullptr && ref_C->data() != nullptr)
     {
         rec.max_error = C.relative_error(*ref_C);
         rec.verified = (rec.max_error <= 1e-5);
+        rec.status_note = rec.verified ? "PASSED" : "NUMERIC_FAIL";
     }
     else
     {
         rec.max_error = 0.0;
         rec.verified = true;
+        rec.status_note = "PASSED";
     }
 
     // Tốc độ tăng tốc & Hiệu suất song song
@@ -624,10 +845,7 @@ void run_cuda_benchmarks(std::vector<BenchmarkRecord> &records, int &test_id,
             test_id++, N, cuda_threads, cuda_algorithms[i], names[i], 0, 0, 0, A, B,
             C_test, &C_ref, t_seq, num_runs, cuda_tile, gpu_cuda_cores);
         records.push_back(record);
-        std::cout << std::fixed << std::setprecision(4) << record.time_sec
-                  << "s | " << std::fixed << std::setprecision(1)
-                  << record.gflops << " GFLOPS | Speedup: " << std::fixed
-                  << std::setprecision(2) << record.speedup << "x\n";
+        std::cout << format_record_console(record) << "\n";
     }
 }
 
@@ -691,9 +909,35 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
                   << std::fixed << std::setprecision(1) << (3.0 * N * N * sizeof(double) / (1024 * 1024)) << " MB)\n";
         std::cout << "====================================================================\n";
 
-        Matrix A(N), B(N), C_ref(N), C_test(N);
-        A.fill_random(0.5, 3.0, 101);
-        B.fill_random(0.5, 3.0, 202);
+        Matrix A, B, C_ref, C_test;
+        try
+        {
+            A.resize(N);
+            B.resize(N);
+            C_ref.resize(N);
+            C_test.resize(N);
+            A.fill_random(0.5, 3.0, 101);
+            B.fill_random(0.5, 3.0, 202);
+        }
+        catch (const std::exception &e)
+        {
+            std::cout << " [QUA TAI RAM] Khong the cap phat ma tran N = " << N << ": " << e.what() << "\n\n";
+            BenchmarkRecord oom_rec;
+            oom_rec.id = test_id++;
+            oom_rec.N = N;
+            oom_rec.threads = hw.logical_processors;
+            oom_rec.algo_name = "System RAM Allocation";
+            oom_rec.algo_type = AlgorithmType::OMP_BASIC_PARALLEL;
+            oom_rec.num_runs = num_runs;
+            oom_rec.flops = 2ULL * N * N * N;
+            oom_rec.memory_mb = 4.0 * static_cast<double>(N) * N * sizeof(double) / (1024.0 * 1024.0);
+            oom_rec.verified = false;
+            oom_rec.is_error = true;
+            oom_rec.status_note = e.what();
+            oom_rec.timestamp = get_current_timestamp();
+            records.push_back(oom_rec);
+            continue;
+        }
 
         // Khối Tile tối ưu theo bộ nhớ đệm
         int bs_l3 = (N >= 1024) ? 256 : 128;
@@ -716,8 +960,19 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
                 last_seq_gflops = seq_rec.gflops;
             }
             records.push_back(seq_rec);
-            std::cout << "Xong (" << std::fixed << std::setprecision(3) << seq_rec.time_sec
-                      << "s, " << std::setprecision(1) << seq_rec.gflops << " GFLOPS)\n";
+            if (seq_rec.is_error)
+            {
+                std::cout << "LOI / QUA TAI (" << seq_rec.status_note << ")\n";
+            }
+            else
+            {
+                std::cout << "Xong (" << std::fixed << std::setprecision(4) << seq_rec.time_sec
+                          << "s | r=" << seq_rec.num_runs
+                          << " | SD=" << std::setprecision(4) << seq_rec.time_stddev << "s"
+                          << " | Var=" << std::scientific << std::setprecision(2) << seq_rec.time_variance
+                          << " | CV=" << std::fixed << std::setprecision(2) << seq_rec.cv_percent << "%"
+                          << ", " << std::setprecision(1) << seq_rec.gflops << " GFLOPS)\n";
+            }
         }
         else
         {
@@ -739,17 +994,25 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
 
             if (need_ref_verify)
             {
-                if (cuda_backend_available())
+                try
                 {
-                    std::cout << " [Kiem dinh] Tao C_ref bang CUDA Shared Memory Tiling... " << std::flush;
-                    matmul_cuda_shared(A.data(), B.data(), C_ref.data(), N, cuda_tile);
-                    std::cout << "Xong.\n";
+                    if (cuda_backend_available())
+                    {
+                        std::cout << " [Kiem dinh] Tao C_ref bang CUDA Shared Memory Tiling... " << std::flush;
+                        matmul_cuda_shared(A.data(), B.data(), C_ref.data(), N, cuda_tile);
+                        std::cout << "Xong.\n";
+                    }
+                    else
+                    {
+                        std::cout << " [Kiem dinh] Tao C_ref bang CPU Tiled L2+L3 (" << hw.logical_processors << " luong)... " << std::flush;
+                        matmul_omp_tiled_l2_l3(A, B, C_ref, hw.logical_processors, bs_l3, bs_l2, bs_l1);
+                        std::cout << "Xong.\n";
+                    }
                 }
-                else
+                catch (const std::exception &e)
                 {
-                    std::cout << " [Kiem dinh] Tao C_ref bang CPU Tiled L2+L3 (" << hw.logical_processors << " luong)... " << std::flush;
+                    std::cout << "CANH BAO (" << e.what() << ") -> Chuyen sang CPU Tiled L2+L3...\n";
                     matmul_omp_tiled_l2_l3(A, B, C_ref, hw.logical_processors, bs_l3, bs_l2, bs_l1);
-                    std::cout << "Xong.\n";
                 }
             }
         }
@@ -780,19 +1043,36 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
             for (int q : current_threads)
             {
                 std::cout << "   --- So luong: " << q << " Cores/Threads ---\n";
-                tune_heterogeneous_gpu_fraction(q, cuda_tile, true);
-                std::cout << "       + CPU + CUDA GPU      : " << std::flush;
-                BenchmarkRecord r_heterogeneous = run_single_test(
-                    test_id++, N, q, AlgorithmType::HETEROGENEOUS_OMP_CUDA,
-                    "5. Ket hop CPU + CUDA GPU", 0, 0, 16, A, B, C_test,
-                    &C_ref, t_seq, num_runs, cuda_tile);
-                records.push_back(r_heterogeneous);
-                std::cout << std::fixed << std::setprecision(4)
-                          << r_heterogeneous.time_sec << "s | "
-                          << std::fixed << std::setprecision(1)
-                          << r_heterogeneous.gflops << " GFLOPS | Speedup: "
-                          << std::fixed << std::setprecision(2)
-                          << r_heterogeneous.speedup << "x\n";
+                try
+                {
+                    tune_heterogeneous_gpu_fraction(q, cuda_tile, true);
+                    std::cout << "       + CPU + CUDA GPU      : " << std::flush;
+                    BenchmarkRecord r_heterogeneous = run_single_test(
+                        test_id++, N, q, AlgorithmType::HETEROGENEOUS_OMP_CUDA,
+                        "5. Ket hop CPU + CUDA GPU", 0, 0, 16, A, B, C_test,
+                        &C_ref, t_seq, num_runs, cuda_tile);
+                    records.push_back(r_heterogeneous);
+                    std::cout << format_record_console(r_heterogeneous) << "\n";
+                }
+                catch (const std::exception &e)
+                {
+                    std::cout << "       + CPU + CUDA GPU      : LOI / QUA TAI (" << e.what() << ")\n";
+                    BenchmarkRecord err_rec;
+                    err_rec.id = test_id++;
+                    err_rec.N = N;
+                    err_rec.threads = q;
+                    err_rec.algo_name = "5. Ket hop CPU + CUDA GPU";
+                    err_rec.algo_type = AlgorithmType::HETEROGENEOUS_OMP_CUDA;
+                    err_rec.cuda_tile = cuda_tile;
+                    err_rec.num_runs = num_runs;
+                    err_rec.flops = 2ULL * N * N * N;
+                    err_rec.memory_mb = 3.0 * static_cast<double>(N) * N * sizeof(double) / (1024.0 * 1024.0);
+                    err_rec.verified = false;
+                    err_rec.is_error = true;
+                    err_rec.status_note = e.what();
+                    err_rec.timestamp = get_current_timestamp();
+                    records.push_back(err_rec);
+                }
             }
         }
 
@@ -812,9 +1092,7 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
                                                               "3. Song song Tiled L2+L3",
                                                               bs_l3, bs_l2, bs_l1, A, B, C_test, &C_ref, t_seq, num_runs);
                     records.push_back(r_l2_l3);
-                    std::cout << std::fixed << std::setprecision(4) << r_l2_l3.time_sec << "s | "
-                              << std::fixed << std::setprecision(1) << r_l2_l3.gflops << " GFLOPS | Speedup: "
-                              << std::fixed << std::setprecision(2) << r_l2_l3.speedup << "x\n";
+                    std::cout << format_record_console(r_l2_l3) << "\n";
                 }
 
                 // Song song OpenMP Tiled L3 + L1 Bypass L2 (Mục 3.6.3)
@@ -826,9 +1104,7 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
                                                                "4. Song song Bypass L2",
                                                                bs_l3, 0, 64, A, B, C_test, &C_ref, t_seq, num_runs);
                     records.push_back(r_bypass);
-                    std::cout << std::fixed << std::setprecision(4) << r_bypass.time_sec << "s | "
-                              << std::fixed << std::setprecision(1) << r_bypass.gflops << " GFLOPS | Speedup: "
-                              << std::fixed << std::setprecision(2) << r_bypass.speedup << "x\n";
+                    std::cout << format_record_console(r_bypass) << "\n";
                 }
 
                 // Song song OpenMP cơ bản
@@ -840,9 +1116,7 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
                                                               "2. Song song OpenMP Co ban",
                                                               0, 0, 0, A, B, C_test, &C_ref, t_seq, num_runs);
                     records.push_back(r_basic);
-                    std::cout << std::fixed << std::setprecision(4) << r_basic.time_sec << "s | "
-                              << std::fixed << std::setprecision(1) << r_basic.gflops << " GFLOPS | Speedup: "
-                              << std::fixed << std::setprecision(2) << r_basic.speedup << "x\n";
+                    std::cout << format_record_console(r_basic) << "\n";
                 }
             }
         }
@@ -850,6 +1124,7 @@ void run_standard_benchmark_suite(std::vector<BenchmarkRecord> &records, const H
     }
 
     std::cout << ">>> HOAN THANH BO THUC NGHIEM!\n";
+    print_threshold_and_regression_summary(hw, records);
 }
 
 // Chạy tùy chỉnh theo người dùng nhập
@@ -910,16 +1185,29 @@ void run_custom_interactive(std::vector<BenchmarkRecord> &records,
     }
 
     int test_id = static_cast<int>(records.size()) + 1;
-    Matrix A(N), B(N), C_ref(N), C_test(N);
-    A.fill_random(1.0, 5.0, 1234);
-    B.fill_random(1.0, 5.0, 5678);
+    const int num_runs = 3;
+    Matrix A, B, C_ref, C_test;
+    try
+    {
+        A.resize(N);
+        B.resize(N);
+        C_ref.resize(N);
+        C_test.resize(N);
+        A.fill_random(1.0, 5.0, 1234);
+        B.fill_random(1.0, 5.0, 5678);
+    }
+    catch (const std::exception &e)
+    {
+        std::cout << "  [QUA TAI RAM] " << e.what() << "\n";
+        return;
+    }
 
     const int bs_l3 = (N >= 1024) ? 256 : 128;
     const int bs_l2 = 64;
     const int bs_l1 = 32;
 
     std::cout << "\nDang khoi chay thuc nghiem voi N = " << N
-              << ", Luong CPU = " << threads << "...\n";
+              << ", Luong CPU = " << threads << " (Lap " << num_runs << " lan)...\n";
 
     // Chuan bi moc Baseline (t_seq) va ma tran doi chung (C_ref):
     // N > 2000: tu dong bo qua Tuan tu (chi chay Song song) va ngoai suy t_seq.
@@ -931,11 +1219,10 @@ void run_custom_interactive(std::vector<BenchmarkRecord> &records,
             std::cout << "  + Tuan tu (Baseline)     : " << std::flush;
             BenchmarkRecord r1 = run_single_test(
                 test_id++, N, 1, AlgorithmType::SEQUENTIAL_BASELINE,
-                "1. Tuan tu (Baseline)", 0, 0, 0, A, B, C_ref, nullptr, -1.0);
+                "1. Tuan tu (Baseline)", 0, 0, 0, A, B, C_ref, nullptr, -1.0, num_runs);
             t_seq = r1.time_sec;
             records.push_back(r1);
-            std::cout << std::fixed << std::setprecision(4) << r1.time_sec << "s | "
-                      << std::setprecision(1) << r1.gflops << " GFLOPS\n";
+            std::cout << format_record_console(r1) << "\n";
         }
         else
         {
@@ -972,11 +1259,9 @@ void run_custom_interactive(std::vector<BenchmarkRecord> &records,
         std::cout << label << std::flush;
         BenchmarkRecord rec = run_single_test(
             test_id++, N, threads, algo, algo_name, l3, l2, l1,
-            A, B, C_test, &C_ref, t_seq, 1, cuda_tile);
+            A, B, C_test, &C_ref, t_seq, num_runs, cuda_tile);
         records.push_back(rec);
-        std::cout << std::fixed << std::setprecision(4) << rec.time_sec << "s | "
-                  << std::setprecision(1) << rec.gflops << " GFLOPS | Speedup: "
-                  << std::setprecision(2) << rec.speedup << "x\n";
+        std::cout << format_record_console(rec) << "\n";
     };
 
     if (run_cpu)
@@ -1006,10 +1291,11 @@ void run_custom_interactive(std::vector<BenchmarkRecord> &records,
     if (run_cuda)
     {
         run_cuda_benchmarks(records, test_id, N, cuda_tile, A, B, C_test,
-                            C_ref, t_seq, 1, hw.gpu_cuda_cores);
+                            C_ref, t_seq, num_runs, hw.gpu_cuda_cores);
     }
 
     std::cout << ">>> Thuc nghiem tuy chinh hoan tat!\n";
+    print_threshold_and_regression_summary(hw, records);
 }
 
 // Khảo sát độ nhạy kích thước khối Cache (Cache Block Tuning)
@@ -1101,8 +1387,9 @@ int main(int argc, char *argv[])
     bool auto_mode = false;
     bool gpu_only = false;
     bool has_custom_algos = false;
+    bool capabilities_mode = false;
     AlgoSelection algo_sel;
-    int runs = 1;
+    int runs = 3;
     int cuda_tile = 16;
     std::vector<int> custom_N_list;
     std::vector<int> custom_thread_list;
@@ -1112,7 +1399,11 @@ int main(int argc, char *argv[])
     for (int i = 1; i < argc; ++i)
     {
         std::string arg = argv[i];
-        if (arg == "--auto" || arg == "-auto" || arg == "--benchmark" || arg == "-b")
+        if (arg == "--capabilities")
+        {
+            capabilities_mode = true;
+        }
+        else if (arg == "--auto" || arg == "-auto" || arg == "--benchmark" || arg == "-b")
         {
             auto_mode = true;
         }
@@ -1201,9 +1492,17 @@ int main(int argc, char *argv[])
                       << "  --threads <T>, -t <T>    Danh sach so luong (VD: -t 1,2,4,8,16 hoac -t 8)\n"
                       << "  --cuda-tile <16|32>      Block CUDA / kich thuoc tile shared memory (mac dinh: 16)\n"
                       << "  --csv <file>, -o <file>  Ten file CSV xuat ket qua (VD: -o results.csv)\n"
+                      << "  --capabilities          Tra ve JSON trang thai backend CUDA\n"
                       << "  --help, -h               Hien thi huong dan nay\n";
             return 0;
         }
+    }
+
+    if (capabilities_mode)
+    {
+        std::cout << "{\"cuda_backend_available\":"
+                  << (cuda_backend_available() ? "true" : "false") << "}\n";
+        return 0;
     }
 
     if (cuda_tile != 16 && cuda_tile != 32)
@@ -1254,8 +1553,8 @@ int main(int argc, char *argv[])
         {
             if (std::cin.eof())
             {
-                std::cout << "\n[Phat hien moi truong khong tuong tac / Profiler] Tu dong chay Benchmark chuan...\n";
-                run_standard_benchmark_suite(records, hw, 1, {512, 1024, 2048, 4096},
+                std::cout << "\n[Phat hien moi truong khong tuong tac / Profiler] Tu dong chay Benchmark chuan (3 lan lap)...\n";
+                run_standard_benchmark_suite(records, hw, 3, {512, 1024, 2048, 4096},
                                              {1, 2, 4, 8, 16}, cuda_tile);
                 print_records_table(records);
                 export_all_files(records, hw);
@@ -1270,7 +1569,7 @@ int main(int argc, char *argv[])
         switch (choice)
         {
         case 1:
-            run_standard_benchmark_suite(records, hw, 1, {512, 1024, 2048, 4096},
+            run_standard_benchmark_suite(records, hw, 3, {512, 1024, 2048, 4096},
                                          {1, 2, 4, 8, 16}, cuda_tile);
             print_records_table(records);
             export_all_files(records, hw);

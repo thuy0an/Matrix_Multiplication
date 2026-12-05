@@ -10,6 +10,7 @@ export function TablesPanel({ records }: TablesPanelProps) {
   const [subView, setSubView] = useState<'milestone' | 'detail'>('milestone');
   const [filterN, setFilterN] = useState<string>('all');
   const [filterGroup, setFilterGroup] = useState<'all' | AlgoGroup>('all');
+  const [expandedId, setExpandedId] = useState<number | null>(null);
 
   const uniqueN = [...new Set(records.map((r) => r.n))].sort((a, b) => a - b);
 
@@ -99,7 +100,18 @@ export function TablesPanel({ records }: TablesPanelProps) {
                 </tr>
               ) : (
                 uniqueN.map((n) => {
-                  const atN = records.filter((r) => r.n === n);
+                  const atN = records.filter((r) => r.n === n && !r.isError && r.time > 0);
+                  if (!atN.length) {
+                    const errAtN = records.find((r) => r.n === n && r.isError);
+                    return (
+                      <tr key={n}>
+                        <th>N = {n}</th>
+                        <td colSpan={5} className="text-[var(--danger)] font-semibold">
+                          Quá tải / Lỗi: {errAtN?.statusNote || 'OOM'}
+                        </td>
+                      </tr>
+                    );
+                  }
                   const best = atN.reduce((a, b) => (b.gflops > a.gflops ? b : a));
                   const cpus = atN.filter((r) => ALGO_META[r.key].group === 'cpu');
                   const hybs = atN.filter((r) => r.key === 'hybrid');
@@ -121,7 +133,8 @@ export function TablesPanel({ records }: TablesPanelProps) {
                             className="w-2.5 h-2.5 rounded-xs"
                             style={{ background: ALGO_META[best.key].color }}
                           />
-                          {ALGO_META[best.key].name} ({best.gflops.toFixed(1)} GFLOPS)
+                          {ALGO_META[best.key].name} ({best.gflops.toFixed(1)} GFLOPS
+                          {(best.runs ?? 1) > 1 ? ` · r=${best.runs}, CV=${(best.cvPct ?? 0).toFixed(1)}%` : ''})
                         </span>
                       </td>
                       <td>
@@ -168,16 +181,21 @@ export function TablesPanel({ records }: TablesPanelProps) {
                 <th>Thuật toán</th>
                 <th>N</th>
                 <th>Luồng</th>
-                <th>Thời gian (ms)</th>
+                <th>Số lần (R)</th>
+                <th>TB (ms)</th>
+                <th>Độ lệch ±SD (ms)</th>
+                <th>Phương sai (s²)</th>
+                <th>CV (%)</th>
+                <th>Min – Max (ms)</th>
                 <th>GFLOPS</th>
                 <th>Speedup</th>
-                <th>Kiểm định</th>
+                <th>Kiểm định / Trạng thái</th>
               </tr>
             </thead>
             <tbody>
               {!filtered.length ? (
                 <tr>
-                  <td colSpan={7} className="text-center text-[var(--muted)] py-8">
+                  <td colSpan={12} className="text-center text-[var(--muted)] py-8">
                     Không có bản ghi khớp bộ lọc.
                   </td>
                 </tr>
@@ -186,27 +204,75 @@ export function TablesPanel({ records }: TablesPanelProps) {
                   const m = ALGO_META[r.key];
                   const ms = r.time * 1000;
                   const msTxt = ms >= 1000 ? ms.toLocaleString('en-US', { maximumFractionDigits: 1 }) : ms.toFixed(2);
+                  const sdMs = (r.stddev ?? 0) * 1000;
+                  const minMs = (r.minTime ?? r.time) * 1000;
+                  const maxMs = (r.maxTime ?? r.time) * 1000;
+                  const hasSamples = Boolean(r.runTimes && r.runTimes.length > 0);
+                  const isExp = expandedId === r.id;
                   return (
-                    <tr key={r.id}>
-                      <th>
-                        <span className="inline-flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-xs" style={{ background: m.color }} />
-                          {m.name}
-                        </span>
-                      </th>
-                      <td>{r.n}</td>
-                      <td>{m.group === 'gpu' ? `${r.threads} CUDA` : `${r.threads}T`}</td>
-                      <td className="font-mono">{msTxt} ms</td>
-                      <td className="font-mono font-semibold">{r.gflops.toFixed(2)}</td>
-                      <td className="font-mono">{r.speedup.toFixed(2)}×</td>
-                      <td
-                        className={`font-semibold ${
-                          r.verified ? 'text-[var(--ok)]' : 'text-[var(--danger)]'
-                        }`}
+                    <>
+                      <tr
+                        key={r.id}
+                        onClick={() => hasSamples && setExpandedId(isExp ? null : r.id)}
+                        className={hasSamples ? 'cursor-pointer hover:bg-[var(--subtle)]/70' : ''}
+                        title={hasSamples ? 'Bấm để xem chi tiết từng lần chạy' : undefined}
                       >
-                        {r.verified ? 'PASSED' : 'FAILED'}
-                      </td>
-                    </tr>
+                        <th>
+                          <span className="inline-flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-xs" style={{ background: m.color }} />
+                            {m.name}
+                          </span>
+                        </th>
+                        <td>{r.n}</td>
+                        <td>{m.group === 'gpu' ? `${r.threads} CUDA` : `${r.threads}T`}</td>
+                        <td className="font-mono font-semibold">{r.runs ?? 1}</td>
+                        <td className="font-mono">{r.isError ? '—' : `${msTxt} ms`}</td>
+                        <td className="font-mono text-[var(--muted)]">
+                          {r.isError ? '—' : `±${sdMs.toFixed(3)}`}
+                        </td>
+                        <td className="font-mono text-xs text-[var(--muted)]">
+                          {r.isError ? '—' : (r.variance ?? 0).toExponential(2)}
+                        </td>
+                        <td className="font-mono">
+                          {r.isError ? (
+                            '—'
+                          ) : (
+                            <span
+                              className={
+                                (r.cvPct ?? 0) >= 5
+                                  ? 'text-[var(--warn)] font-semibold'
+                                  : 'text-[var(--ink)]'
+                              }
+                            >
+                              {(r.cvPct ?? 0).toFixed(2)}%
+                            </span>
+                          )}
+                        </td>
+                        <td className="font-mono text-xs text-[var(--muted)]">
+                          {r.isError ? '—' : `${minMs.toFixed(2)} – ${maxMs.toFixed(2)}`}
+                        </td>
+                        <td className="font-mono font-semibold">{r.isError ? '—' : r.gflops.toFixed(2)}</td>
+                        <td className="font-mono">{r.isError ? '—' : `${r.speedup.toFixed(2)}×`}</td>
+                        <td
+                          className={`font-semibold ${
+                            r.isError || !r.verified ? 'text-[var(--danger)]' : 'text-[var(--ok)]'
+                          }`}
+                        >
+                          {r.isError ? r.statusNote || 'OOM / LỖI' : r.verified ? 'PASSED' : 'FAILED'}
+                        </td>
+                      </tr>
+                      {isExp && r.runTimes && (
+                        <tr key={`${r.id}-samples`} className="bg-[var(--subtle)]/50">
+                          <td colSpan={12} className="text-xs font-mono text-[var(--muted)] py-2 px-4">
+                            <strong className="text-[var(--ink)]">
+                              Chi tiết {r.runTimes.length} lần chạy (giây):
+                            </strong>{' '}
+                            {r.runTimes.map((t, idx) => `Lần ${idx + 1}: ${t.toFixed(6)}s (${(t * 1000).toFixed(2)}ms)`).join('  |  ')}
+                            {'  ·  '}Bộ nhớ: {(r.memMb ?? 0).toFixed(2)} MB
+                          </td>
+                        </tr>
+                      )}
+                    </>
                   );
                 })
               )}

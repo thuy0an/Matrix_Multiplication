@@ -1,6 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, LineChart } from 'echarts/charts';
+import { BarChart, LineChart, CustomChart } from 'echarts/charts';
 import {
   GridComponent,
   TooltipComponent,
@@ -13,10 +13,12 @@ import { UniversalTransition } from 'echarts/features';
 import type { ECharts, EChartsCoreOption } from 'echarts/core';
 import { ALGO_META, ALGO_ORDER } from '../data';
 import type { ActiveStep, AlgoKey, BenchmarkRecord, ExecutionPlan } from '../types';
+import { fitPowerLaw } from '../utils/statistics';
 
 echarts.use([
   BarChart,
   LineChart,
+  CustomChart,
   GridComponent,
   TooltipComponent,
   AxisPointerComponent,
@@ -50,12 +52,30 @@ interface EChartPanelProps {
   enableZoom?: boolean;
   compact?: boolean;
   chartScope?: ChartScope;
+  showErrorBars?: boolean;
+  showFitCurve?: boolean;
 }
 
 function getBest(data: BenchmarkRecord[], n: number, key: AlgoKey): BenchmarkRecord | null {
-  const list = data.filter((d) => d.n === n && d.key === key);
+  const list = data.filter((d) => d.n === n && d.key === key && !d.isError && d.time > 0);
   if (!list.length) return null;
   return list.reduce((a, b) => (b.gflops > a.gflops ? b : a));
+}
+
+function fmtStatRows(rec: BenchmarkRecord, muted: string): string {
+  const r = rec.runs ?? 1;
+  const sdMs = (rec.stddev ?? 0) * 1000;
+  const varS2 = rec.variance ?? 0;
+  const cv = rec.cvPct ?? 0;
+  const minMs = (rec.minTime ?? rec.time) * 1000;
+  const maxMs = (rec.maxTime ?? rec.time) * 1000;
+  if (r <= 1 && sdMs <= 0) {
+    return `<div style="color:${muted};font-size:11.5px;margin-top:3px">Số lần chạy: ${r} · Bộ nhớ: ${(rec.memMb ?? 0).toFixed(1)} MB</div>`;
+  }
+  return `<div style="color:${muted};font-size:11.5px;margin-top:4px;border-top:1px dashed ${muted}44;padding-top:4px">
+    Lần chạy: <b>${r}</b> · SD: <b>±${sdMs.toFixed(2)} ms</b> · Var: <b>${varS2.toExponential(2)} s²</b><br/>
+    CV: <b>${cv.toFixed(2)}%</b> · Min–Max: ${fmtMs(minMs)} – ${fmtMs(maxMs)}
+  </div>`;
 }
 
 function fmtMs(ms: number): string {
@@ -94,6 +114,8 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
     enableZoom = false,
     compact = false,
     chartScope = 'auto',
+    showErrorBars = true,
+    showFitCurve = false,
   },
   ref
 ) {
@@ -154,7 +176,7 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    const visible = records.filter((r) => !hiddenAlgos.has(r.key));
+    const visible = records.filter((r) => !hiddenAlgos.has(r.key) && !r.isError && r.time > 0);
     const measuredNs = [...new Set(visible.map((r) => r.n))].sort((a, b) => a - b);
     // Lock X-axis to plan.sizes while running so chart never jumps sideways
     const allNs =
@@ -390,8 +412,92 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
           ? `Thời gian (ms · N=${targetN})`
           : `Speedup (× · N=${targetN})`;
 
+      const barErrData =
+        showErrorBars && (kind === 'time' || kind === 'gflops')
+          ? rows
+              .map((r, idx) => {
+                if (!r.rec || r.value == null) return null;
+                const delta = kind === 'time' ? (r.rec.stddev ?? 0) * 1000 : (r.rec.gflopsStd ?? 0);
+                if (delta <= 0) return null;
+                const lo = logAxis ? Math.max(r.value * 0.15, r.value - delta) : Math.max(0, r.value - delta);
+                const hi = r.value + delta;
+                return [lo, hi, idx];
+              })
+              .filter(Boolean)
+          : [];
+
+      const barSeries: any[] = [
+        {
+          id: `bar-${kind}`,
+          type: 'bar',
+          barMaxWidth: compact ? 22 : 30,
+          universalTransition: !isRunning,
+          data: rows.map((r) => {
+            const color = ALGO_META[r.key].color;
+            return {
+              value: r.value,
+              itemStyle: {
+                color,
+                borderRadius: [0, 4, 4, 0],
+              },
+              label: {
+                show: r.value != null,
+                position: 'right',
+                formatter: () => {
+                  if (r.value == null) return '';
+                  if (kind === 'time') return fmtMs(r.value);
+                  if (kind === 'speedup') return `${r.value.toFixed(1)}×`;
+                  return `${r.value.toFixed(1)} G`;
+                },
+                color: ink,
+                fontWeight: 600,
+                fontSize,
+              },
+            };
+          }),
+        },
+      ];
+
+      if (barErrData.length) {
+        barSeries.push({
+          id: `bar-err-${kind}`,
+          type: 'custom',
+          name: 'Độ lệch chuẩn (±SD)',
+          silent: true,
+          z: 10,
+          renderItem: (_params: any, api: any) => {
+            const yIdx = api.value(2);
+            const loPt = api.coord([api.value(0), yIdx]);
+            const hiPt = api.coord([api.value(1), yIdx]);
+            const cap = 4;
+            return {
+              type: 'group',
+              children: [
+                {
+                  type: 'line',
+                  shape: { x1: loPt[0], y1: loPt[1], x2: hiPt[0], y2: hiPt[1] },
+                  style: { stroke: ink, lineWidth: 1.5, opacity: 0.75 },
+                },
+                {
+                  type: 'line',
+                  shape: { x1: loPt[0], y1: loPt[1] - cap, x2: loPt[0], y2: loPt[1] + cap },
+                  style: { stroke: ink, lineWidth: 1.5, opacity: 0.75 },
+                },
+                {
+                  type: 'line',
+                  shape: { x1: hiPt[0], y1: hiPt[1] - cap, x2: hiPt[0], y2: hiPt[1] + cap },
+                  style: { stroke: ink, lineWidth: 1.5, opacity: 0.75 },
+                },
+              ],
+            };
+          },
+          encode: { x: [0, 1], y: 2 },
+          data: barErrData,
+        });
+      }
+
       return {
-        structKey: `bar|data|${kind}|${targetN}|${theme}|${logAxis}|${enableZoom}|${compact}|${isTargetRunning}|${rows.map((r) => r.key).join(',')}`,
+        structKey: `bar|data|${kind}|${targetN}|${theme}|${logAxis}|${enableZoom}|${compact}|${isTargetRunning}|${showErrorBars}|${rows.map((r) => r.key).join(',')}`,
         option: {
           animation: !reducedMotion,
           animationDuration: 300,
@@ -419,9 +525,12 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
               const tag = ALGO_META[row.key].group === 'gpu' ? 'GPU CUDA' : `${row.rec.threads}T`;
               return `<div style="font-variant-numeric:tabular-nums">
               <strong>${row.name}</strong> · N = ${targetN} (${tag})<br/>
-              Hiệu năng: <strong>${row.rec.gflops.toFixed(2)} GFLOPS</strong><br/>
+              Hiệu năng: <strong>${row.rec.gflops.toFixed(2)} GFLOPS</strong>${
+                (row.rec.gflopsStd ?? 0) > 0 ? ` (±${row.rec.gflopsStd!.toFixed(2)})` : ''
+              }<br/>
               Thời gian: <strong>${fmtMs(row.rec.time * 1000)}</strong><br/>
               Speedup: <strong>${row.rec.speedup.toFixed(2)}×</strong>
+              ${fmtStatRows(row.rec, muted)}
             </div>`;
             },
           },
@@ -446,37 +555,7 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
             axisLine: { lineStyle: { color: gridColor } },
             axisTick: { show: false },
           },
-          series: [
-            {
-              id: `bar-${kind}`,
-              type: 'bar',
-              barMaxWidth: compact ? 22 : 30,
-              universalTransition: !isRunning,
-              data: rows.map((r) => {
-                const color = ALGO_META[r.key].color;
-                return {
-                  value: r.value,
-                  itemStyle: {
-                    color,
-                    borderRadius: [0, 4, 4, 0],
-                  },
-                  label: {
-                    show: r.value != null,
-                    position: 'right',
-                    formatter: () => {
-                      if (r.value == null) return '';
-                      if (kind === 'time') return fmtMs(r.value);
-                      if (kind === 'speedup') return `${r.value.toFixed(1)}×`;
-                      return `${r.value.toFixed(1)} G`;
-                    },
-                    color: ink,
-                    fontWeight: 600,
-                    fontSize,
-                  },
-                };
-              }),
-            },
-          ],
+          series: barSeries,
         },
       };
     }
@@ -570,8 +649,91 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
       };
     });
 
+    // Add Power-Law Approximation Curve overlays (y = a * N^b) when toggled on
+    if (showFitCurve && (kind === 'time' || kind === 'gflops') && allNs.length >= 2) {
+      presentKeys.forEach((k) => {
+        const m = ALGO_META[k];
+        const pts = allNs
+          .map((n) => {
+            const rec = getBest(visible, n, k);
+            if (!rec) return null;
+            const y = kind === 'time' ? rec.time * 1000 : rec.gflops;
+            return y > 0 ? { x: n, y } : null;
+          })
+          .filter(Boolean) as { x: number; y: number }[];
+        const fit = fitPowerLaw(pts);
+        if (!fit) return;
+        series.push({
+          name: `Xấp xỉ ${m.shortName} (R²=${fit.r2.toFixed(3)})`,
+          type: 'line',
+          symbol: 'none',
+          smooth: true,
+          silent: true,
+          lineStyle: { color: m.color, width: 1.4, type: 'dashed', opacity: 0.5 },
+          data: allNs.map((n) => Number(fit.predict(n).toFixed(3))),
+        });
+      });
+    }
+
+    // Add Error Whiskers (±SD) on line view
+    if (showErrorBars && (kind === 'time' || kind === 'gflops')) {
+      const errPts: [number, number, number, string][] = [];
+      presentKeys.forEach((k) => {
+        const m = ALGO_META[k];
+        allNs.forEach((n, xIdx) => {
+          const rec = getBest(visible, n, k);
+          if (!rec) return;
+          const center = kind === 'time' ? rec.time * 1000 : rec.gflops;
+          const delta = kind === 'time' ? (rec.stddev ?? 0) * 1000 : (rec.gflopsStd ?? 0);
+          if (delta > 0) {
+            const lo = logAxis ? Math.max(center * 0.2, center - delta) : Math.max(0, center - delta);
+            const hi = center + delta;
+            errPts.push([xIdx, lo, hi, m.color]);
+          }
+        });
+      });
+      if (errPts.length) {
+        series.push({
+          id: `line-err-${kind}`,
+          type: 'custom',
+          name: 'Độ lệch chuẩn (±SD)',
+          silent: true,
+          z: 8,
+          renderItem: (_params: any, api: any) => {
+            const xIdx = api.value(0);
+            const loPt = api.coord([xIdx, api.value(1)]);
+            const hiPt = api.coord([xIdx, api.value(2)]);
+            const color = api.value(3) as string;
+            const cap = 3.5;
+            return {
+              type: 'group',
+              children: [
+                {
+                  type: 'line',
+                  shape: { x1: loPt[0], y1: loPt[1], x2: hiPt[0], y2: hiPt[1] },
+                  style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                },
+                {
+                  type: 'line',
+                  shape: { x1: loPt[0] - cap, y1: loPt[1], x2: loPt[0] + cap, y2: loPt[1] },
+                  style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                },
+                {
+                  type: 'line',
+                  shape: { x1: hiPt[0] - cap, y1: hiPt[1], x2: hiPt[0] + cap, y2: hiPt[1] },
+                  style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                },
+              ],
+            };
+          },
+          encode: { x: 0, y: [1, 2] },
+          data: errPts,
+        });
+      }
+    }
+
     return {
-      structKey: `line|data|${kind}|${theme}|${logAxis}|${enableZoom}|${compact}|${presentKeys.join(',')}`,
+      structKey: `line|data|${kind}|${theme}|${logAxis}|${enableZoom}|${compact}|${showErrorBars}|${showFitCurve}|${presentKeys.join(',')}`,
       option: {
         animation: !reducedMotion,
         animationDuration: 320,
@@ -600,14 +762,19 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
             const rows = items
               .map((p) => {
                 const v = Number(p.value);
+                const raw: BenchmarkRecord | undefined = p.data?.raw;
                 const txt =
                   kind === 'time'
                     ? fmtMs(v)
                     : kind === 'speedup'
                     ? `${v.toFixed(2)}×`
                     : `${v.toFixed(2)} GFLOPS`;
+                const sdPart =
+                  raw && (raw.runs ?? 1) > 1
+                    ? `<span style="color:${muted};font-size:11px;margin-left:6px">(r=${raw.runs}, CV=${(raw.cvPct ?? 0).toFixed(1)}%)</span>`
+                    : '';
                 return `<div style="display:flex;justify-content:space-between;gap:18px;font-variant-numeric:tabular-nums;margin:2px 0">
-                <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${p.color};margin-right:6px"></span>${p.seriesName}</span>
+                <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${p.color};margin-right:6px"></span>${p.seriesName}${sdPart}</span>
                 <strong>${txt}</strong>
               </div>`;
               })
@@ -650,7 +817,7 @@ export const EChartPanel = forwardRef<EChartPanelHandle, EChartPanelProps>(funct
     prevStructKeyRef.current = structKey;
     chartRef.current.setOption(option, { notMerge: shouldReplace });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, records, hiddenAlgos, useLogScale, threadN, theme, plan, activeStep, isRunning, enableZoom, compact, chartScope]);
+  }, [kind, records, hiddenAlgos, useLogScale, threadN, theme, plan, activeStep, isRunning, enableZoom, compact, chartScope, showErrorBars, showFitCurve]);
 
   return <div ref={containerRef} style={{ width: '100%', height }} />;
 });
